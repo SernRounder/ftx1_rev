@@ -1,0 +1,83 @@
+{
+  "ft8_rx.elf": {
+    "reference": {
+      "path": "FTX-1/FTX-1_DISPLAY_V0110.SFL",
+      "sha256": "539b4d348e93a840a3ae6346a951315b3ac1863b20f817223b25b02ced879189"
+    },
+    "sections": {
+      ".stage1": {
+        "address": "0x6052C670",
+        "size": 7012,
+        "sha256": "b90c9016f0362d9ea6c5c0170c84641dcbfe2c275c31016bd3dfe8b1b6810edd"
+      },
+      ".payload": {
+        "address": "0x606C2FC0",
+        "size": 28428,
+        "sha256": "552372bbe56d46ef1770475c200f9a2221d085b4804ce76a86cd190b5af868fa"
+      }
+    }
+  },
+  "ft8_main.elf": {
+    "reference": {
+      "path": "FTX-1/FTX-1_MAIN_V0113.SFL",
+      "sha256": "edf66ebf6f0c4d161878eb595674a54c1f93edb906065df9cb30b2a05fb9fe3b"
+    },
+    "sections": {
+      ".payload": {
+        "address": "0xFFF87DC2",
+        "size": 459,
+        "sha256": "2f133a4da6bdc3956c063ac70cf32d019012c656f80db3a573a4ef2f725d726a"
+      },
+      ".c2": {
+        "address": "0xFFF68BA0",
+        "size": 676,
+        "sha256": "94bd3b53ac3d6b58740c0a43a4405bc7124e972d7875655dfd8bf1d0920079e6"
+      }
+    }
+  },
+  "ft8_mode.elf": {
+    "reference": {
+      "path": "FTX-1/FT8.BIN",
+      "abi": 3,
+      "mode": 2,
+      "sha256": "2bf1f4a3c72cec945e884965f8c8173d8691002814d2e6d93f6a57b7bc24ab91"
+    },
+    "sections": {
+      ".plugin": {
+        "address": "0x607B8000",
+        "size": 32368,
+        "sha256": "7f8bfe48e8b943f85f51695f0560c4c0b70cf92ae0eb3f59f4c44e9431aba541"
+      }
+    }
+  },
+  "cw.elf": {
+    "reference": {
+      "path": "FTX-1/CW.BIN",
+      "abi": 1,
+      "mode": 4,
+      "sha256": "737b1380297ff4de7ebf63a2e2308017ae8460a70341f0805309dab4d430882d"
+    },
+    "sections": {
+      ".plugin": {
+        "address": "0x607B8000",
+        "size": 5272,
+        "sha256": "28b32ebb24a043032d0a39f3ec9ee7ec843ece8eb8a2b24e1d057c76137acb10"
+      }
+    }
+  },
+  "sstv.elf": {
+    "reference": {
+      "path": "FTX-1/SSTV.BIN",
+      "abi": 1,
+      "mode": 6,
+      "sha256": "5507c8c52315a328de723d04182dfea36cfa07affa6826883609d2a30e286ca8"
+    },
+    "sections": {
+      ".plugin": {
+        "address": "0x607B8000",
+        "size": 11872,
+        "sha256": "3c829372c939c663b98f1c4c7dd10248ac77e66d1795cf99a2e5747419b5b7d0"
+      }
+    }
+  }
+}

@@ -80,12 +80,12 @@ def branch_hooks(elf, patches, *, vectors=False):
     return hooks
 
 
-def label_hooks(elf):
+def label_hooks(elf, *, mode_plugins=False):
     symtab = elf.get_section_by_name(".symtab")
     address = symtab.get_symbol_by_name("ft8_custom_label")[0]["st_value"]
     trampoline = bytes.fromhex("dff800f0") + struct.pack("<I", address)
     return [
-        "--hook", "0xc04d6:092b:0f2b",
+        "--hook", f"0xc04d6:092b:{'102b' if mode_plugins else '0f2b'}",
         "--hook", f"0x1f3a8:bcf1080f03d80349:{trampoline.hex()}",
     ]
 

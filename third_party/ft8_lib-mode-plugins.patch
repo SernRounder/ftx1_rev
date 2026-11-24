@@ -1,0 +1,232 @@
+diff --git a/common/monitor.c b/common/monitor.c
+index 6bd228acc9d79388eaec3a23612dd9623a389f33..f24082fa7db88a9ee19bb469e9ca2b2d1935d09d 100644
+--- a/common/monitor.c
++++ b/common/monitor.c
+@@ -55 +55 @@ static void waterfall_free(ftx_waterfall_t* me)
+-void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++int monitor_init(monitor_t* me, const monitor_config_t* cfg)
+@@ -56,0 +57 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    *me = (monitor_t){0};
+@@ -66,0 +68,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->window)
++        goto no_memory;
+@@ -75,0 +79,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->last_frame)
++        goto no_memory;
+@@ -82,0 +88,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->fft_work)
++        goto no_memory;
+@@ -83,0 +91,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->fft_cfg)
++        goto no_memory;
+@@ -93,0 +103,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->ifft_work)
++        goto no_memory;
+@@ -94,0 +106,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->ifft_cfg)
++        goto no_memory;
+@@ -107,0 +121,2 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    if (!me->wf.mag)
++        goto no_memory;
+@@ -112,0 +128,5 @@ void monitor_init(monitor_t* me, const monitor_config_t* cfg)
++    return 1;
++
++no_memory:
++    monitor_free(me);
++    return 0;
+@@ -118,0 +139,3 @@ void monitor_free(monitor_t* me)
++#ifdef WATERFALL_USE_PHASE
++    free(me->ifft_work);
++#endif
+@@ -142 +164,0 @@ void monitor_process(monitor_t* me, const float* frame)
+-        kiss_fft_scalar timedata[me->nfft];
+@@ -157 +179 @@ void monitor_process(monitor_t* me, const float* frame)
+-        for (int pos = 0; pos < me->nfft; ++pos)
++        for (int pair = 0; pair < me->nfft / 2; ++pair)
+@@ -159 +181,3 @@ void monitor_process(monitor_t* me, const float* frame)
+-            timedata[pos] = me->window[pos] * me->last_frame[pos];
++            const int pos = 2 * pair;
++            freqdata[pair].r = me->window[pos] * me->last_frame[pos];
++            freqdata[pair].i = me->window[pos + 1] * me->last_frame[pos + 1];
+@@ -161 +185 @@ void monitor_process(monitor_t* me, const float* frame)
+-        kiss_fftr(me->fft_cfg, timedata, freqdata);
++        kiss_fftr_packed(me->fft_cfg, freqdata, freqdata);
+diff --git a/common/monitor.h b/common/monitor.h
+index dd70d8dba50547682ba4b47161fa5dea53fddd27..f27f934f3aa444bfd36a856522547db83a7daf4b 100644
+--- a/common/monitor.h
++++ b/common/monitor.h
+@@ -49 +49 @@ typedef struct
+-void monitor_init(monitor_t* me, const monitor_config_t* cfg);
++int monitor_init(monitor_t* me, const monitor_config_t* cfg);
+@@ -62 +62 @@ void monitor_resynth(const monitor_t* me, const candidate_t* candidate, float* s
+-#endif // _INCLUDE_MONITOR_H_
+\ No newline at end of file
++#endif // _INCLUDE_MONITOR_H_
+diff --git a/fft/_kiss_fft_guts.h b/fft/_kiss_fft_guts.h
+index bf5d53c7100f008f83ee50f992f1dc6f5cce4ccf..f928968e80539ae8253d9ef6637da4fd4583005f 100644
+--- a/fft/_kiss_fft_guts.h
++++ b/fft/_kiss_fft_guts.h
+@@ -128,0 +129,4 @@ struct kiss_fft_state{
++#elif defined(FT8_RADIO)
++#  define KISS_FFT_COS(phase) cosf(phase)
++#  define KISS_FFT_SIN(phase) sinf(phase)
++#  define HALF_OF(x) ((x)*.5f)
+@@ -134,0 +139,8 @@ struct kiss_fft_state{
++#ifdef FT8_RADIO
++typedef float kf_phase_t;
++#define KF_PI 3.14159265358979323846f
++#else
++typedef double kf_phase_t;
++#define KF_PI 3.141592653589793238462643383279502884
++#endif
++
+diff --git a/fft/kiss_fft.c b/fft/kiss_fft.c
+index af2f695d8de658be900e154ec65144a650c15f77..1a84b68fd289a6139eb8cda2664b8a9f404cbbfa 100644
+--- a/fft/kiss_fft.c
++++ b/fft/kiss_fft.c
+@@ -306,2 +305,0 @@ void kf_factor(int n,int * facbuf)
+-    double floor_sqrt;
+-    floor_sqrt = floor( sqrt((double)n) );
+@@ -317 +315 @@ void kf_factor(int n,int * facbuf)
+-            if (p > floor_sqrt)
++            if (p > n / p)
+@@ -352,2 +350 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem
+-            const double pi=3.141592653589793238462643383279502884197169399375105820974944;
+-            double phase = -2*pi*i / nfft;
++            kf_phase_t phase = -2 * KF_PI * i / nfft;
+diff --git a/fft/kiss_fftr.c b/fft/kiss_fftr.c
+index 8102132c0efd0fa36da7eb4a8df90ad68128a108..09348f822731fb98fbdab897605108005c9637d7 100644
+--- a/fft/kiss_fftr.c
++++ b/fft/kiss_fftr.c
+@@ -52,2 +52 @@ kiss_fftr_cfg kiss_fftr_alloc(int nfft,int inverse_fft,void * mem,size_t * lenme
+-        double phase =
+-            -3.14159265358979323846264338327 * ((double) (i+1) / nfft + .5);
++        kf_phase_t phase = -KF_PI * ((kf_phase_t)(i + 1) / nfft + (kf_phase_t)0.5);
+@@ -63 +62,5 @@ void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *fr
+-    /* input buffer timedata is stored row-wise */
++    kiss_fftr_packed(st, (const kiss_fft_cpx*)timedata, freqdata);
++}
++
++void kiss_fftr_packed(kiss_fftr_cfg st, const kiss_fft_cpx *time_pairs, kiss_fft_cpx *freqdata)
++{
+@@ -75 +78 @@ void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *fr
+-    kiss_fft( st->substate , (const kiss_fft_cpx*)timedata, st->tmpbuf );
++    kiss_fft( st->substate , time_pairs, st->tmpbuf );
+diff --git a/fft/kiss_fftr.h b/fft/kiss_fftr.h
+index 588948d30b71e1f9c622339b9c4f1c5a06c36546..8685d2b46c94f143d311b15fa73eef0cd172645d 100644
+--- a/fft/kiss_fftr.h
++++ b/fft/kiss_fftr.h
+@@ -42,0 +43,4 @@ void kiss_fftr(kiss_fftr_cfg cfg,const kiss_fft_scalar *timedata,kiss_fft_cpx *f
++/* Pack even samples in .r and odd samples in .i. The forward FFT consumes
++   all nfft/2 input pairs before writing output, so both pointers may alias. */
++void kiss_fftr_packed(kiss_fftr_cfg cfg, const kiss_fft_cpx *time_pairs, kiss_fft_cpx *freqdata);
++
+diff --git a/ft8/decode.c b/ft8/decode.c
+index efb1718d5ad4fc2a9db38ba58e399a6a3da0696c..a1235c37385924bd528adec5abf77f8824e9f6d2 100644
+--- a/ft8/decode.c
++++ b/ft8/decode.c
+@@ -191,0 +192,4 @@ int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candi
++#ifdef FTX_FT8_ONLY
++    int (*sync_fun)(const ftx_waterfall_t*, const ftx_candidate_t*) = ft8_sync_score;
++    const int num_tones = 8;
++#else
+@@ -193,0 +198 @@ int ftx_find_candidates(const ftx_waterfall_t* wf, int num_candidates, ftx_candi
++#endif
+@@ -329,0 +335 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
++#ifndef FTX_FT8_ONLY
+@@ -334,0 +341 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
++#endif
+@@ -368,0 +376 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
++#ifndef FTX_FT8_ONLY
+@@ -378,0 +387 @@ bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand
++#endif
+@@ -592 +601 @@ static void pack_bits(const uint8_t bit_array[], int num_bits, uint8_t packed[])
+-}
+\ No newline at end of file
++}
+diff --git a/ft8/ldpc.c b/ft8/ldpc.c
+index 539a1df2694d4bff143fc1d3ab2fda8c66ce8977..b41826c23267114175177cc885357afb79213185 100644
+--- a/ft8/ldpc.c
++++ b/ft8/ldpc.c
+@@ -129,0 +130,79 @@ static int ldpc_check(uint8_t codeword[])
++#ifdef FTX_LDPC_FIXED_POINT
++/* Normalized min-sum for processors without fast floating point. Keep LLRs
++   positive for bit 1, matching bp_decode and the likelihood extractor. */
++void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
++{
++    int16_t channel[FTX_LDPC_N];
++    int16_t check_to_bit[FTX_LDPC_N][3] = {0};
++    int belief[FTX_LDPC_N];
++    uint8_t edge[FTX_LDPC_M][7];
++    *ok = FTX_LDPC_M;
++
++    for (int n = 0; n < FTX_LDPC_N; ++n)
++    {
++        const float x = codeword[n];
++        channel[n] = x > 16.0f ? 4096 : x < -16.0f ? -4096 : x == x ? (int16_t)(x * 256.0f) : 0;
++    }
++    for (int m = 0; m < FTX_LDPC_M; ++m)
++    {
++        for (int i = 0; i < kFTX_LDPC_Num_rows[m]; ++i)
++        {
++            const int n = kFTX_LDPC_Nm[m][i] - 1;
++            for (int j = 0; j < 3; ++j)
++                if (kFTX_LDPC_Mn[n][j] == m + 1)
++                    edge[m][i] = (uint8_t)j;
++        }
++    }
++
++    for (int iter = 0; iter < max_iters; ++iter)
++    {
++        int ones = 0;
++        for (int n = 0; n < FTX_LDPC_N; ++n)
++        {
++            belief[n] = channel[n] + check_to_bit[n][0] + check_to_bit[n][1] + check_to_bit[n][2];
++            plain[n] = belief[n] > 0;
++            ones += plain[n];
++        }
++        if (!ones)
++            break;
++        const int errors = ldpc_check(plain);
++        if (errors < *ok)
++            *ok = errors;
++        if (!errors)
++            return;
++
++        for (int m = 0; m < FTX_LDPC_M; ++m)
++        {
++            const int row_size = kFTX_LDPC_Num_rows[m];
++            int positive[7];
++            int parity = 0;
++            int min1 = 32767, min2 = 32767, min_index = 0;
++            for (int i = 0; i < row_size; ++i)
++            {
++                const int n = kFTX_LDPC_Nm[m][i] - 1;
++                const int extrinsic = belief[n] - check_to_bit[n][edge[m][i]];
++                positive[i] = extrinsic > 0;
++                parity ^= positive[i];
++                const int magnitude = extrinsic < 0 ? -extrinsic : extrinsic;
++                if (magnitude < min1)
++                {
++                    min2 = min1;
++                    min1 = magnitude;
++                    min_index = i;
++                }
++                else if (magnitude < min2)
++                {
++                    min2 = magnitude;
++                }
++            }
++            for (int i = 0; i < row_size; ++i)
++            {
++                const int n = kFTX_LDPC_Nm[m][i] - 1;
++                const int mag = i == min_index ? min2 : min1;
++                const int scaled = (3 * mag) / 4;
++                check_to_bit[n][edge[m][i]] = (int16_t)((parity ^ positive[i]) ? scaled : -scaled);
++            }
++        }
++    }
++}
++#else
+@@ -213,0 +293 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
++#endif

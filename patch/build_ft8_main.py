@@ -69,6 +69,11 @@ def compile_payload(toolchain, work):
     run("as", asm, "-o", obj)
     run("as", PAYLOAD / "ft8_main_hooks.S", "-o", hooks)
     run("ld", "--relax", "-T", PAYLOAD / "ft8_main.ld", hooks, obj, "-o", elf)
+    return read_linked_payload(elf)
+
+
+def read_linked_payload(elf, *, mode_plugins=False):
+    """Validate the linked MAIN and C2 sections and derive the stock edits."""
     with elf.open("rb") as f:
         file = ELFFile(f)
         payload = file.get_section_by_name(".payload")
@@ -101,12 +106,15 @@ def compile_payload(toolchain, work):
             edits[address] = (original, branch(address, target, link, len(original)))
 
         btn_table = symbols.get_symbol_by_name("_ft8_custom_btn_table")[0]["st_value"]
-        if not C2_CODE <= btn_table <= C2_CODE + len(c2_data) - 72:
+        count = 73 if mode_plugins else 72
+        if not C2_CODE <= btn_table <= C2_CODE + len(c2_data) - count:
             raise ValueError(f"_ft8_custom_btn_table ({btn_table:#x}) lies outside C2 payload")
         expected_table = bytes.fromhex(load_sq9pd_data()["main"]["button_table_70_hex"]) + b"\xee\xef"
-        actual_table = c2_data[btn_table - C2_CODE:btn_table - C2_CODE + 72]
+        if mode_plugins:
+            expected_table += b"\xf0"
+        actual_table = c2_data[btn_table - C2_CODE:btn_table - C2_CODE + count]
         if actual_table != expected_table:
-            raise ValueError("Unexpected 72-entry custom button table contents")
+            raise ValueError(f"Unexpected {count}-entry custom button table contents")
         if btn_table < 0xFF800000:
             raise ValueError(f"C2 table address {btn_table:#x} cannot be sign-extended from 24 bits")
         edits[0xFFF0CFF5] = (
@@ -118,7 +126,10 @@ def compile_payload(toolchain, work):
             b"\xfb\xee" + btn_table.to_bytes(4, "little")[:3],
         )
         for address, old_hex, new_hex in BTN_COUNT_EDITS:
-            edits[address] = (bytes.fromhex(old_hex), bytes.fromhex(new_hex))
+            new = bytes.fromhex(new_hex)
+            if mode_plugins:
+                new = new[:-1] + bytes((new[-1] + 1,))
+            edits[address] = (bytes.fromhex(old_hex), new)
         return payload_data, c2_data, edits
 
 
