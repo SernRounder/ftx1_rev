@@ -8,7 +8,7 @@ FXP 旨在将 Yaesu FTX-1（DISPLAY V01-10 + MAIN V01-13）从“每加一个新
 
 1. **统一入口（方案 A）**：原厂 `FUNC` 菜单仅保留一个 `PLUGINS` 入口按钮，`MAIN` 固件只需要维护一个通用插件状态与安全发射看门狗。此后新增 RTTY、PSK31、SSTV、WSPR、频谱仪、通联日志等插件，**完全不需要再修改或重刷 `MAIN` / `DISPLAY` 固件**。
 2. **动态 `2.20 MiB` 独占内存 + `Layer 5` 全屏双缓冲**：平时主界面维持原厂 5 帧全双缓冲零频闪；进入 FXP 后动态关停 VDC5 `Layer 3 / Layer 4` 硬件扫屏并将 `Layer 5` 切为不透明全屏双缓冲，释放出 **`2,250 KiB`（`0x60177000 .. 0x603A97FF`）连续内存池**，其中 **`0x60200000 .. 0x602FFFFF`（整 1 MiB MMU Section）动态开启 L1/L2 Write-Back Cache 与执行权限**，突破原 `32 KiB` 代码墙与 Strongly-Ordered 慢访存限制。
-3. **双前端同后端声明式 UI（方案 A）**：`.FXP` 二进制包内统一存放紧凑的指针无关 `.fxp_ui` 二进制描述表；开发侧既可用 [`ui.json`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/examples/spectrum_modem/ui.json) 编写界面，也可用 [`fxp_ui.h`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_ui.h) 的 C99 宏 DSL 在代码中静态声明，两者经 [`fxp_pack.py`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/tools/fxp_pack.py) 编译生成**逐字节完全一致**的 `.fxp_ui` 表。
+3. **双前端同后端声明式 UI（方案 A）**：`.FXP` 二进制包内统一存放紧凑的指针无关 `.fxp_ui` 二进制描述表；开发侧既可用 `ui.json` 编写界面，也可用 [`fxp_ui.h`](../../fxp/include/fxp_ui.h) 的 C99 宏 DSL 在代码中静态声明，两者经 [`fxp_pack.py`](../../fxp/tools/fxp_pack.py) 编译生成**逐字节完全一致**的 `.fxp_ui` 表。
 4. **物理按键与旋钮完全接管**：插件运行期间彻底屏蔽原厂突变弹窗，面板按键与五路编码器经 FXP 路由器按策略分配，同时保留 `PWR/LOCK`、`SWR` 保护与 `PTT` 超时租约等底层安全链路。
 
 ---
@@ -20,15 +20,15 @@ FXP 旨在将 Yaesu FTX-1（DISPLAY V01-10 + MAIN V01-13）从“每加一个新
 | `0x60000000 .. 0x60176FFF` | `1,500 KiB` | Uncached (`SO`) | **`Layer 5` 双缓冲（`2 × 750 KiB`）**：宿主 UI 渲染（桌面、顶栏、控件、模态窗、画布合成） |
 | `0x60177000 .. 0x60186FFF` | `64 KiB` | Uncached (`SO`) | **Host 保留区**：挂载当前 `.fxp_ui` 模式表与宿主状态槽 |
 | `0x60187000 .. 0x601FFFFF` | `484 KiB` | Uncached (`SO`) | **`FXP_MEM_DMA` 内存池**：离屏 `CANVAS` 像素缓冲、Audio RX/TX DMA 环 |
-| `0x60200000 .. 0x6025FFFF` | `384 KiB` | **WB Cached + Exec** | **插件代码与 BSS 加载区**（[`fxp_plugin.ld`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/ld/fxp_plugin.ld) 固定链接基址 `0x60200000`） |
+| `0x60200000 .. 0x6025FFFF` | `384 KiB` | **WB Cached + Exec** | **插件代码与 BSS 加载区**（[`fxp_plugin.ld`](../../fxp/ld/fxp_plugin.ld) 固定链接基址 `0x60200000`） |
 | `0x60260000 .. 0x602FFFFF` | `640 KiB` | **WB Cached + RW** | **`FXP_MEM_FAST` 高速堆**：FFT/Goertzel/解调器/图像编解码热数据（允许非对齐访问） |
 | `0x60300000 .. 0x603A97FF` | `678 KiB` | Uncached (`SO`) | **`FXP_MEM_BULK` 大容量池**：多页瀑布历史、SSTV 原图帧、日志索引缓存 |
 
-> **关键设计**：插件退出返回桌面时，[`fxp_host_core.c`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_host_core.c) 自动以 `O(1)` 复位 `DMA / FAST / BULK` 三个线性池并关闭遗留 TX/RX；退回原厂主界面前清零整个 `2,250 KiB` 区域并恢复 `0x60200000` 的 Strongly-Ordered MMU 属性。
+> **关键设计**：插件退出返回桌面时，[`fxp_host_core.c`](../../fxp/host/fxp_host_core.c) 自动以 `O(1)` 复位 `DMA / FAST / BULK` 三个线性池并关闭遗留 TX/RX；退回原厂主界面前清零整个 `2,250 KiB` 区域并恢复 `0x60200000` 的 Strongly-Ordered MMU 属性。
 
 ---
 
-## 3. `.FXP` v1.0 二进制打包规范（[`fxp_manifest.h`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_manifest.h)）
+## 3. `.FXP` v1.0 二进制打包规范（[`fxp_manifest.h`](../../fxp/include/fxp_manifest.h)）
 
 插件文件存放于 `I:\FTX-1\PLUGINS\<NAME>.FXP`，私有持久数据沙箱自动挂载在 `I:\FTX-1\PLUGINS\DATA\<plugin_id>\`。
 
@@ -46,7 +46,7 @@ FXP 旨在将 Yaesu FTX-1（DISPLAY V01-10 + MAIN V01-13）从“每加一个新
 
 ---
 
-## 4. 双前端声明式 UI 系统（[`fxp_ui.h`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_ui.h)）
+## 4. 双前端声明式 UI 系统（[`fxp_ui.h`](../../fxp/include/fxp_ui.h)）
 
 ### 4.1 屏幕标准划分（`800 × 480`）
 - **系统顶栏（`y = 0..35`，`36 px`）**：宿主自动绘制 `RX/TX` 徽章、VFO 大字频率、电台模式、S 表/发射功率条、UTC/GPS 时间，以及**非阻塞瞬态 HUD 条**（`VOL` / `SQL` / `VFO`）。
@@ -60,7 +60,7 @@ FXP 旨在将 Yaesu FTX-1（DISPLAY V01-10 + MAIN V01-13）从“每加一个新
 
 ---
 
-## 5. 插件 C ABI 与线程/浮点保证（[`fxp_sdk.h`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_sdk.h)）
+## 5. 插件 C ABI 与线程/浮点保证（[`fxp_sdk.h`](../../fxp/include/fxp_sdk.h)）
 
 ### 5.1 线程与 VFP/NEON 约定
 所有插件回调（`on_init`、`on_event`、`on_audio_rx`、`on_tick`、`on_stop`）**全部由宿主的 `fxp-worker` 线程串行派发**，且宿主在进入线程前自动开启并保存/恢复 VFPv4/NEON 上下文。
@@ -79,7 +79,7 @@ FXP 旨在将 Yaesu FTX-1（DISPLAY V01-10 + MAIN V01-13）从“每加一个新
 
 ---
 
-## 6. 全量按键与五路编码器接管路由表（[`fxp_input.h`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_input.h)）
+## 6. 全量按键与五路编码器接管路由表（[`fxp_input.h`](../../fxp/include/fxp_input.h)）
 
 | 输入源 | 默认路由策略 | 行为说明 |
 | :--- | :--- | :--- |
@@ -95,9 +95,9 @@ FXP 旨在将 Yaesu FTX-1（DISPLAY V01-10 + MAIN V01-13）从“每加一个新
 
 ## 7. Milestone 2 实机固件接入蓝图（DISPLAY V01-10 + MAIN V01-13）
 
-> 本节记录下一步把已验证的 [`fxp/host/`](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_host_core.c) 接入实机固件所需对接点（当前 Milestone 1 未改动任何原厂固件文件）：
+> 本节记录下一步把已验证的 [`fxp/host/`](../../fxp/host/fxp_host_core.c) 接入实机固件所需对接点（当前 Milestone 1 未改动任何原厂固件文件）：
 
-1. **5 帧跳表物理重排**（[merge_display.py](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/patch/merge_display.py) 三处跳表 `0x448c4`、`0x44d4c`、`0x44db4`）：保持 5 帧数量不变，重排为 `L5=[0x60000000, 0x600BB800]`、`L4=[0x60177000, 0x60232800]`、`L3=0x602EE000`，平时 5 帧全双缓冲零变化。
+1. **5 帧跳表物理重排**（[merge_display.py](../../patch/merge_display.py) 三处跳表 `0x448c4`、`0x44d4c`、`0x44db4`）：保持 5 帧数量不变，重排为 `L5=[0x60000000, 0x600BB800]`、`L4=[0x60177000, 0x60232800]`、`L3=0x602EE000`，平时 5 帧全双缓冲零变化。
 2. **进入/退出 FXP 硬件切换序列**：
    - 进入：`FUN_60460af4(3); FUN_60460af4(4); FUN_60460af4(6); FUN_60460a6c(5, 1); FUN_60444f68(1);` → 调用原厂 `0x60402d9c(0x60200000, 0x100000)` 开启 `1 MiB` WB Cache 并设置可执行。
    - 运行中：在 `FUN_6044367c` 旁路 `0x604438f8..0x60443ae4` 与 `FUN_60424914`，在 `FUN_60441ff8` 旁路像素分支仅保留 `STOCK_UI` 更新，在 `FUN_60460b44` 跳过 `L4` 翻转与 DMA 拷贝仅翻转 `L5`，并在 `0x604128B0`（`E0` 按键发送）与 `0x60414EB0`（`E1` 旋钮发送）钩入 `fxp_host_on_key` / `fxp_host_on_dial`。

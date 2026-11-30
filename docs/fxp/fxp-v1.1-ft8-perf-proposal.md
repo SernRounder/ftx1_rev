@@ -269,12 +269,12 @@ struct fxp_plugin_entry {
 
 | 模块文件 | 核心改动项 | 对应需求 |
 | :--- | :--- | :--- |
-| [fxp_display_hooks.S](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_display_hooks.S) | 全面改为 `d0–d31` NEON 上下文切换；简化跳板调用 | F2 |
-| [fxp_display.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_display.c) | 新增 `fxp-worker` 任务；细粒度 MMU 扩展池至 `>= 960 KiB`；`fxp-io` 改 Event Flag 唤醒 + `8–16 KiB` 写聚合并管 ADIF 索引；支持 8/12/16 kHz 与 `tx_schedule` | F1, F3, F4, F5, F8 |
-| [fxp_host_core.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_host_core.h) / [fxp_host_core.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_host_core.c) | 直接切至 `0x0101` ABI；`on_render` 脏矩形直绘；`.fxp_ui` 上限扩至 `128`、支持动态软键与 `\t` 列表；内建 `mem_mark/rewind` 与 `perf` | F1, F3, F7, F8 |
-| [fxp_gfx.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_gfx.c) | `16.16` 无除法缩放 blit、NEON `lut_blit_i8_to_565`、`FXP_COL_TRANSPARENT` 透明文字、`gfx_round_card` | F2, F3, F7 |
-| [fxp_main.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_main.c) | 实现 `FXP_OP_SET_TX_POWER`、`FXP_OP_SET_SPLIT`、`FXP_OP_SET_FILTER` 与定时 PTT 协议 | F5, F6 |
-| [sim_harness.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/tests/sim_harness.c) | `sim_tx_write_pcm` 统一返回消费样本数并模拟实时消耗速率；仿真 `fxp-worker` 与 Direct-Draw | F1, F3, F5, F8 |
+| [fxp_display_hooks.S](../../fxp/firmware/fxp_display_hooks.S) | 全面改为 `d0–d31` NEON 上下文切换；简化跳板调用 | F2 |
+| [fxp_display.c](../../fxp/firmware/fxp_display.c) | 新增 `fxp-worker` 任务；细粒度 MMU 扩展池至 `>= 960 KiB`；`fxp-io` 改 Event Flag 唤醒 + `8–16 KiB` 写聚合并管 ADIF 索引；支持 8/12/16 kHz 与 `tx_schedule` | F1, F3, F4, F5, F8 |
+| [fxp_host_core.h](../../fxp/host/fxp_host_core.h) / [fxp_host_core.c](../../fxp/host/fxp_host_core.c) | 直接切至 `0x0101` ABI；`on_render` 脏矩形直绘；`.fxp_ui` 上限扩至 `128`、支持动态软键与 `\t` 列表；内建 `mem_mark/rewind` 与 `perf` | F1, F3, F7, F8 |
+| [fxp_gfx.c](../../fxp/host/fxp_gfx.c) | `16.16` 无除法缩放 blit、NEON `lut_blit_i8_to_565`、`FXP_COL_TRANSPARENT` 透明文字、`gfx_round_card` | F2, F3, F7 |
+| [fxp_main.c](../../fxp/firmware/fxp_main.c) | 实现 `FXP_OP_SET_TX_POWER`、`FXP_OP_SET_SPLIT`、`FXP_OP_SET_FILTER` 与定时 PTT 协议 | F5, F6 |
+| [sim_harness.c](../../fxp/tests/sim_harness.c) | `sim_tx_write_pcm` 统一返回消费样本数并模拟实时消耗速率；仿真 `fxp-worker` 与 Direct-Draw | F1, F3, F5, F8 |
 
 ---
 

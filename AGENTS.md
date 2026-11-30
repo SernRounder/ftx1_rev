@@ -1,6 +1,6 @@
 # AI 复现入口
 
-先读 [README](README.md) 和 [全插件版构建与使用](docs/full-plugins.md)，从仓库根目录按依赖、输入、构建、测试的顺序执行。重建旧联合版时参照[对应复现指南](docs/reproduce.md)。
+先读 [README](README.md)、[全插件版构建与使用](docs/full-plugins.md) 和 [FXP v2.0 指南](docs/fxp/README.md)，从仓库根目录按依赖、输入、构建、测试的顺序执行。重建旧联合版时参照[对应复现指南](docs/reproduce.md)。
 
 - 使用指南固定的 JP 原厂基线和依赖版本。哈希不符时报告文件、期望值和实际值，先定位输入差异。
 - 使用本次构建生成的 SFL、ELF 和 BIN 配对运行测试。记录命令、退出码、两份镜像的 SHA-256 和首个失败。

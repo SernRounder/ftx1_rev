@@ -22,7 +22,7 @@ FXP v1.0 成功验证了“在不破坏原厂 5-FB 双缓冲结构与 NORTi/RI60
 
 ## 2. 全量需求归并与 v1.0 历史包袱清退清单（FT8 + SSTV + CW）
 
-下表将 `FT8`（`F1–F8`，源自 [fxp-v1.1-ft8-perf-proposal.md](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/docs/fxp-v1.1-ft8-perf-proposal.md)）、`SSTV`（`G1–G5` + `ARCH-01..06`，源自 [fxp-abi-v1.1-proposal.md](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/docs/fxp-abi-v1.1-proposal.md) 与 [fxp-v1.1-platform-architecture-rfc.md](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/docs/fxp-v1.1-platform-architecture-rfc.md)）及 `CW` 实机实战需求（`C1–C9`）彻底打通合并为 V1.1 平台能力矩阵：
+下表将 `FT8`（`F1–F8`，源自 [fxp-v1.1-ft8-perf-proposal.md](fxp-v1.1-ft8-perf-proposal.md)）、`SSTV`（`G1–G5` + `ARCH-01..06`，源自 [fxp-abi-v1.1-proposal.md](fxp-abi-v1.1-proposal.md) 与 [fxp-v1.1-platform-architecture-rfc.md](fxp-v1.1-platform-architecture-rfc.md)）及 `CW` 实机实战需求（`C1–C9`）彻底打通合并为 V1.1 平台能力矩阵：
 
 | 需求域 | 编号 | v1.0 实机痛点与源码/硬件根因 | V1.1 Clean-Slate 彻底解法 | 受益插件 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -235,7 +235,7 @@ stateDiagram-v2
    - `KEYED` 期间只要租约剩余 `< max_lease_ms / 2`，`fxp-ui` 自动发 `FXP_OP_TX_RENEW`，SSTV `187 s` PD180 不断连；
    - **`hang_ms`（CW 挂起保活）**：当 CW 缓冲区暂时播完一个字但操作员正在继续键入，或手动处于打字窗口时，平台保持 PTT/PA 连续吸合输出静音直到 `hang_ms` 超时（如 `500–1200 ms`），**彻底避免字符间反复吸合/释放继电器损伤硬件**；
    - **`COOLDOWN`（>= 150 ms 强制冷却保护）**：释放发射后必须等待 MAIN 真正回归 `FXP_LINK_IDLE` 且经过冷却窗才允许下一轮 `TX_START`，防止继电器反冲抢切。
-3. **跨核比特契约编译期锁死**：V1.1 从共同头文件 [fxp_link.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_link.h) 导出全部掩码与移位宏（如 `FXP_LINK_RF_STATE_MASK`、`FXP_LINK_TOKEN_SHIFT`），并以 `_Static_assert` 锁定结构偏移，绝不允许再次出现手写魔数造成的位错位。
+3. **跨核比特契约编译期锁死**：V1.1 从共同头文件 [fxp_link.h](../../fxp/firmware/fxp_link.h) 导出全部掩码与移位宏（如 `FXP_LINK_RF_STATE_MASK`、`FXP_LINK_TOKEN_SHIFT`），并以 `_Static_assert` 锁定结构偏移，绝不允许再次出现手写魔数造成的位错位。
 
 ### 6.4 原生射频拓展控制与 MAIN 硬件 CW 键控 (`C1` / `F6`)
 
@@ -642,13 +642,13 @@ struct fxp_plugin_entry {
 
 | 代码模块 | 核心改造任务 |
 | :--- | :--- |
-| [fxp_display_hooks.S](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_display_hooks.S) | 全上下文扩展至 NEON `{d0–d31}`；新增 `RSPI4 DMA`、`RTC/PPS` 锁存与 `SCIF5` 状态唤醒钩子 |
-| [fxp_display.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_display.c) | L2 三张粗页表切换 + 弹性代码槽；`fxp-audio`/`fxp-ui`/`fxp-worker`/`fxp-io` 多任务协调；VDC5 L5 色键开关 + 影子局部 DMAC/NEON 呈帧；32 槽优先级 `fxp_link v2`；8 槽触控队 |
-| [fxp_host_core.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_host_core.c) | 无包袱 `0x0101` 运行时；TLSF 双池分配器；`on_render` 脏矩形；`.fxp_ui v2`（128 控件、`\t` 分栏、动态软键、半屏实时键盘、`on_highlight` 文件弹窗）；统一点击音规则 |
-| [fxp_gfx.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_gfx.c) | 删除 `nonkey` 与内循环除法；`16.16` + NEON 双线性缩放；透明多字号字体；`round_card`/`pill`/`aa_line`/`aa_dot`/`ycbcr` 共享原语 |
-| [fxp_main.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_main.c) & [fxp_link.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/firmware/fxp_link.h) | 实现 `SET_FILTER`、`SET_TX_POWER`、`SET_SPLIT`、`TX_RENEW`、硬件 **`CW_CTRL`**、`session_guard` 自动回滚、ALC/SWR/WPM 遥测扩充 |
+| [fxp_display_hooks.S](../../fxp/firmware/fxp_display_hooks.S) | 全上下文扩展至 NEON `{d0–d31}`；新增 `RSPI4 DMA`、`RTC/PPS` 锁存与 `SCIF5` 状态唤醒钩子 |
+| [fxp_display.c](../../fxp/firmware/fxp_display.c) | L2 三张粗页表切换 + 弹性代码槽；`fxp-audio`/`fxp-ui`/`fxp-worker`/`fxp-io` 多任务协调；VDC5 L5 色键开关 + 影子局部 DMAC/NEON 呈帧；32 槽优先级 `fxp_link v2`；8 槽触控队 |
+| [fxp_host_core.c](../../fxp/host/fxp_host_core.c) | 无包袱 `0x0101` 运行时；TLSF 双池分配器；`on_render` 脏矩形；`.fxp_ui v2`（128 控件、`\t` 分栏、动态软键、半屏实时键盘、`on_highlight` 文件弹窗）；统一点击音规则 |
+| [fxp_gfx.c](../../fxp/host/fxp_gfx.c) | 删除 `nonkey` 与内循环除法；`16.16` + NEON 双线性缩放；透明多字号字体；`round_card`/`pill`/`aa_line`/`aa_dot`/`ycbcr` 共享原语 |
+| [fxp_main.c](../../fxp/firmware/fxp_main.c) & [fxp_link.h](../../fxp/firmware/fxp_link.h) | 实现 `SET_FILTER`、`SET_TX_POWER`、`SET_SPLIT`、`TX_RENEW`、硬件 **`CW_CTRL`**、`session_guard` 自动回滚、ALC/SWR/WPM 遥测扩充 |
 | `fxp/sdk_rt/` & `fxp/dsp/` (新增) | 平台级 NEON `fft_r2c` / `fir` / `nco` / `atan2` / `goertzel` 与统一 `fxp_sdk_rt.a` |
-| [sim_harness.c](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/tests/sim_harness.c) & `test_fxp_vm.py` | 实速率音频消费模型 + 多任务竞态模拟 + `ftx1vm` 串口忙/异步 ACK 测试 |
+| [sim_harness.c](../../fxp/tests/sim_harness.c) & `test_fxp_vm.py` | 实速率音频消费模型 + 多任务竞态模拟 + `ftx1vm` 串口忙/异步 ACK 测试 |
 
 ### 11.2 推荐四阶段开发路线
 

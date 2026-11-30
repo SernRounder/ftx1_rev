@@ -163,7 +163,7 @@ struct fxp_host_api_v11 {
 
 ## 4. `SSTV.FXP` 对 v1.1 的提前兼容策略（已落地实现）
 
-本次迁移完成的 `fxp/plugins/sstv/` 已内置 [sstv_v11_compat.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/plugins/sstv/sstv_v11_compat.h)，并在 `manifest.json` 保持 `target_abi = 0x0100`（可在现役 FXP v1.0 固件与模拟器直接运行）：
+本次迁移完成的 `fxp/plugins/sstv/` 已内置 `sstv_v11_compat.h`，并在 `manifest.json` 保持 `target_abi = 0x0100`（可在现役 FXP v1.0 固件与模拟器直接运行）：
 
 1. **运行在 FXP v1.0 时**：
    - 使用 `fopen` / `fwrite` / `fclose` / `remove` + 沙箱 `gallery.idx` 索引 + `open_file_picker` 工作，所有收发、预览、VFP 加速功能 100% 可用。

@@ -67,7 +67,7 @@ FXP 平台在不破坏原厂无线电后台业务的前提下，由两颗 MCU �
    - 宿主提供的 `gfx_*` 绘图函数（如 `gfx_fill_rect`、`gfx_text`）已内置 `nonkey()` 映射会自动将 `0x0000` 转为 `0x0821`；但**插件直接写入绑定了 `FXP_FMT_RGB565` 的自定义 Canvas 像素缓冲区时，务必自行保证不写入 `0x0000`**（例如用 `FXP_COL_BLACK = 0x0821`）。
 
 3. **红线 3：`256 KiB` 静态镜像上限**
-   - 链接脚本 [fxp_plugin.ld](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/ld/fxp_plugin.ld) 强制检查：`(.text + .rodata + .data + .bss) <= 256 KiB (0x40000)`。
+   - 链接脚本 [fxp_plugin.ld](../../fxp/ld/fxp_plugin.ld) 强制检查：`(.text + .rodata + .data + .bss) <= 256 KiB (0x40000)`。
    - **禁止在全局或 `static` 变量中定义大数组**（否则直接撑爆 `.bss`）。插件全局静态变量原则上只保留宿主指针 `H` 与应用状态指针 `S`（共 8 字节），其余全部内存均在 `on_init()` 中通过 `host->sys.mem_alloc()` 动态申请。
 
 4. **红线 4：60 Hz 非阻塞回调 + Freestanding 无 libc 环境**
@@ -102,7 +102,7 @@ I:\FTX-1\
 
 ### 3.2 `.FXP` 二进制文件格式（`512 B Header + Payload`）
 
-每个 `.FXP` 文件由 [fxp_pack.py](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/tools/fxp_pack.py) 生成，结构严格对齐 SD 扇区：
+每个 `.FXP` 文件由 [fxp_pack.py](../../fxp/tools/fxp_pack.py) 生成，结构严格对齐 SD 扇区：
 
 | 偏移 | 长度 | 内容 | 说明 |
 | --- | --- | --- | --- |
@@ -165,7 +165,7 @@ I:\FTX-1\
 
 ### 4.1 入口声明宏
 
-每个插件**必须且仅能在一个 `.c` 文件中**调用 `FXP_DECLARE_PLUGIN` 宏（定义位于 [fxp_sdk.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_sdk.h)）：
+每个插件**必须且仅能在一个 `.c` 文件中**调用 `FXP_DECLARE_PLUGIN` 宏（定义位于 [fxp_sdk.h](../../fxp/include/fxp_sdk.h)）：
 
 ```c
 FXP_DECLARE_PLUGIN(on_init, on_event, on_audio_rx, on_tick, on_stop);
@@ -231,7 +231,7 @@ y = 480 └──────────┴──────────┴─
 
 ### 5.2 宿主硬性容量上限表
 
-设计 UI 与数据绑定时，严禁越过以下宿主运行时静态数组上限（定义在 [fxp_host_core.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/host/fxp_host_core.h)）：
+设计 UI 与数据绑定时，严禁越过以下宿主运行时静态数组上限（定义在 [fxp_host_core.h](../../fxp/host/fxp_host_core.h)）：
 
 | 常量 | 上限值 | 说明 |
 | --- | --- | --- |
@@ -250,7 +250,7 @@ y = 480 └──────────┴──────────┴─
 
 两种声明方式在打包后生成的 `"FUI1"` 二进制表**逐字节完全等价**：
 - **方式 A（推荐）：独立 `ui.json`** — 结构清晰易维护，打包时通过 `--ui ui.json` 注入。
-- **方式 B：C99 宏 DSL（[fxp_ui.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_ui.h)）** — 用 `FXP_DEFINE_UI_SCHEMA(...)` 编译进 ELF `.fxp_ui` 段，适合单文件极限发布；打包时省略 `--ui` 即可自动提取。
+- **方式 B：C99 宏 DSL（[fxp_ui.h](../../fxp/include/fxp_ui.h)）** — 用 `FXP_DEFINE_UI_SCHEMA(...)` 编译进 ELF `.fxp_ui` 段，适合单文件极限发布；打包时省略 `--ui` 即可自动提取。
 
 ### 5.4 14 种控件类型与 JSON 属性对照
 
@@ -301,7 +301,7 @@ y = 480 └──────────┴──────────┴─
 
 ### 6.1 物理按键完整路由规则
 
-所有前面板物理按键扫描码定义在 [fxp_input.h](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/include/fxp_input.h)（动作码：`FXP_KEY_RELEASE = 0`，`FXP_KEY_PRESS = 1`，`FXP_KEY_LONG_PRESS = 2`）：
+所有前面板物理按键扫描码定义在 [fxp_input.h](../../fxp/include/fxp_input.h)（动作码：`FXP_KEY_RELEASE = 0`，`FXP_KEY_PRESS = 1`，`FXP_KEY_LONG_PRESS = 2`）：
 
 | 按键枚举 | 扫描码 | 默认行为 | 可否拦截 |
 | --- | --- | --- | --- |
@@ -561,7 +561,7 @@ python -B fxp/tools/fxp_pack.py inspect "work/fxp_build/hello_smeter/HELLOSMT.FX
 
 额外常用工具子命令：
 - 仅校验/编译 `ui.json`：`python -B fxp/tools/fxp_pack.py compile-ui ui.json -o test.fui`
-- 重建整套发布产物（含固件与内置插件）：`python -u -B fxp/build_fxp_release.py`（若需纳入新插件，可参考 `build_plugin_fxp()` 注册到 [build_fxp_release.py](file:///c:/Users/serna/Documents/Agent_Projects/rev_ftx1/fxp/build_fxp_release.py)）
+- 重建整套发布产物（含固件与内置插件）：`python -u -B fxp/build_fxp_release.py`（若需纳入新插件，可参考 `build_plugin_fxp()` 注册到 [build_fxp_release.py](../../fxp/build_fxp_release.py)）
 
 ### 8.3 PC 仿真器与 ARM Unicorn VM 自动化测试
 
