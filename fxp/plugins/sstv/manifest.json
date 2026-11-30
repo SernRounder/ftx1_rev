@@ -1,0 +1,8 @@
+{
+  "id": "sstv",
+  "title": "SSTV Multimode",
+  "author": "FTX-1 FXP",
+  "version": "2.0.0",
+  "summary": "8-mode SSTV RX/TX with BMP gallery",
+  "category": "modem"
+}

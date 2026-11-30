@@ -1,0 +1,8 @@
+{
+  "id": "swrscan",
+  "title": "SWR Scanner",
+  "author": "FTX-1 FXP SDK",
+  "version": "2.0.0",
+  "summary": "101-point SWR sweep and CSV export",
+  "category": "analyzer"
+}

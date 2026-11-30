@@ -1,0 +1,29 @@
+{
+  "root_page_id": 1,
+  "pages": [
+    {
+      "id": 1,
+      "flags": 0,
+      "bg": "bg",
+      "default_focus_id": 11,
+      "title": "SWR SCANNER"
+    }
+  ],
+  "softkeys": [
+    { "page_id": 1, "slot": 0, "style": "default", "event_id": 0,   "state_id": 0,  "label": "BACK" },
+    { "page_id": 1, "slot": 1, "style": "primary", "event_id": 101, "state_id": 10, "label": "SCAN/STOP" },
+    { "page_id": 1, "slot": 2, "style": "default", "event_id": 102, "state_id": 0,  "label": "SPAN" },
+    { "page_id": 1, "slot": 3, "style": "amber",   "event_id": 103, "state_id": 0,  "label": "TUNE MIN" },
+    { "page_id": 1, "slot": 4, "style": "default", "event_id": 104, "state_id": 0,  "label": "CLEAR" },
+    { "page_id": 1, "slot": 5, "style": "default", "event_id": 105, "state_id": 0,  "label": "SAVE CSV" }
+  ],
+  "widgets": [
+    { "id": 10, "page_id": 1, "parent_id": 0,  "type": "panel",  "style": "card",    "x": 12,  "y": 6,   "w": 776, "h": 298, "bg": "panel", "label": "SWR GRAPH (1.0-5.0+)" },
+    { "id": 11, "page_id": 1, "parent_id": 10, "type": "canvas", "style": "default", "x": 8,   "y": 26,  "w": 760, "h": 264, "event_id": 201, "label": "SWR PLOT" },
+
+    { "id": 21, "page_id": 1, "parent_id": 0,  "type": "metric", "style": "card",    "x": 12,  "y": 312, "w": 188, "h": 76, "state_id": 1, "fg": "green",  "bg": "panel", "label": "MIN SWR",      "unit": "%s" },
+    { "id": 22, "page_id": 1, "parent_id": 0,  "type": "metric", "style": "card",    "x": 208, "y": 312, "w": 188, "h": 76, "state_id": 2, "fg": "focus",  "bg": "panel", "label": "CURSOR FREQ",  "unit": "%s" },
+    { "id": 23, "page_id": 1, "parent_id": 0,  "type": "metric", "style": "card",    "x": 404, "y": 312, "w": 188, "h": 76, "state_id": 3, "fg": "accent", "bg": "panel", "label": "CURSOR SWR",   "unit": "%s" },
+    { "id": 24, "page_id": 1, "parent_id": 0,  "type": "metric", "style": "card",    "x": 600, "y": 312, "w": 188, "h": 76, "state_id": 4, "fg": "amber",  "bg": "panel", "label": "SPAN / STATE", "unit": "%s" }
+  ]
+}

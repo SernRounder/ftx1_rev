@@ -28,6 +28,36 @@ class AlwaysReadyFlags(StubDevice):
         return (1 << (8 * min(size, 4))) - 1     # 0xFF.. bytes
 
 
+class IRQCMinimal(StubDevice):
+    """RZ/A1H IRQC (external interrupt controller) @0xFCFEF800.
+
+    Registers: ICR0 (+0x00), ICR1 (+0x02, 2 bits per IRQn trigger mode),
+    IRQRR (+0x04, IRQ pin status).  An earlier revision mislabeled this
+    window "pior"; Linux r7s72100.dtsi and the RZ/A1H hardware manual both
+    place IRQC here.  Records ICR1 writes (e.g. 0xC00 at +2 = IRQ5
+    both-edge, armed by FUN_604131fc) and reports no pending external
+    IRQs.  To exercise an external IRQ, pend the matching GIC INTID via
+    board.gic.pend()."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.icr1 = 0
+        self.icr1_writes = []
+
+    def read(self, off, size):
+        if off == 0x02:                       # ICR1
+            return self.icr1
+        if off == 0x04:                       # IRQRR: no IRQ pin asserted
+            return 0x0000
+        return 0
+
+    def write(self, off, value, size):
+        if off == 0x02:
+            self.icr1 = value & 0xFFFF
+            self.icr1_writes.append(self.icr1)
+        self.writes[off] = value
+
+
 class RIICMinimal(StubDevice):
     """Minimal RIIC (I2C master) model for boot: ICSR2 (0x24) reports
     TDRE|TEND|START (bus idle, tx empty); ICDRR (0x30) reads 0.  The touch
@@ -59,8 +89,8 @@ def attach_stubs(bus, log=None):
         StubDevice("mtu2", addrs.MTU2_BASE, 0x300),
         StubDevice("jcu", addrs.JCU_BASE, 0x200),
         StubDevice("dmac", 0xE8200000, 0x1000),
-        StubDevice("irqc", 0xFCFE7000, 0x100),
-        StubDevice("pior", 0xFCFEF800, 0x100),
+        StubDevice("irqc-cpg-zone", 0xFCFE7000, 0x100),
+        IRQCMinimal("irqc", 0xFCFEF800, 0x100),
     ]
     for dev in devs:
         bus.attach(dev)

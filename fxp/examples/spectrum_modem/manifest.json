@@ -1,0 +1,8 @@
+{
+  "id": "specmodem",
+  "title": "Spectrum & Modem",
+  "author": "FTX-1 FXP SDK",
+  "version": "2.0.0",
+  "summary": "V2 Exokernel AF Waterfall & Tone Modem",
+  "category": "modem"
+}

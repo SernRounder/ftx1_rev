@@ -1,0 +1,8 @@
+{
+  "id": "cwskim",
+  "title": "CW Skimmer",
+  "author": "FTX-1 FXP",
+  "version": "2.0.0",
+  "summary": "0-3kHz CW Skimmer + Dual-Mode CW RX/TX",
+  "category": "decoder"
+}

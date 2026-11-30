@@ -1,0 +1,8 @@
+{
+  "id": "aprs_hf",
+  "title": "HF APRS",
+  "author": "FTX-1 FXP",
+  "version": "1.0.0",
+  "summary": "300 baud AX.25 APRS monitor and packet TX",
+  "category": "modem"
+}

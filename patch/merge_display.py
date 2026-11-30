@@ -26,15 +26,95 @@ FUNC_TILE_CALL = 0x38868
 TAIL_TILE_VECTOR = 0x2c3040
 DISPLAY_COPY_LIMIT = 0x2d0000           # supported image window ends at 0x606d0000
 
+_STOCK_448B8 = (0x60177000, 0x600BB800, 0x602EE000, 0x60000000, 0x60232800)
+_STOCK_44D40 = (0x60177000, 0x602EE000, 0x600BB800, 0x60232800, 0x60000000)
+
+_JT_448B8 = {0x60177000: 'd8484460', 0x600BB800: 'e4484460', 0x602EE000: 'f4484460', 0x60000000: '00494460', 0x60232800: '08494460'}
+_JT_44D40 = {0x60177000: '604d4460', 0x602EE000: '7c4d4460', 0x600BB800: '6c4d4460', 0x60232800: '904d4460', 0x60000000: '884d4460'}
+_JT_44DA4 = {0x60177000: 'c84d4460', 0x600BB800: 'd04d4460', 0x602EE000: 'd84d4460', 0x60000000: 'e04d4460', 0x60232800: 'e84d4460'}
+
+
+def _fb_table_patches(l3, l4_a, l4_b, l5):
+    draw_map = (l3, l4_a, l4_b, l5, l5)
+    snap_map = (l3, l4_b, l4_a, l5, l5)
+    return (
+        (0x448c4, ''.join(_JT_448B8[a] for a in _STOCK_448B8), ''.join(_JT_448B8[a] for a in draw_map)),
+        (0x44d4c, ''.join(_JT_44D40[a] for a in _STOCK_44D40), ''.join(_JT_44D40[a] for a in snap_map)),
+        (0x44db4, ''.join(_JT_44DA4[a] for a in _STOCK_448B8), ''.join(_JT_44DA4[a] for a in draw_map)),
+    )
+
+
+# Shared single-buffered L5 patches (skip L5 flip/memcpy in screenshot swap & BMP toast)
+_L5_SINGLE_COMMON = (
+    # FUN_60460cf0 (screenshot swap param!=0): skip L5 flip/memcpy
+    (0x60d04, '040094e5', '7080bde8'),
+    # FUN_604616ec (BMP screenshot): nop out bl 0x60443c1c temporary capture toast
+    (0x61740, '3589ffeb', '0000a0e1'),
+)
+# Shared 3-FB (single-buffered L4 + L5) swap skip patches
+_THREE_FB_SWAP_COMMON = (
+    # FUN_60460b44 (swap_fn): return via pop {r4-r8, pc} after VDC5 L4/L5 latch & 0x200 check
+    (0x60bd4, '0200a0e3', 'f081bde8'),
+    *_L5_SINGLE_COMMON,
+    # FUN_60460cf0 (screenshot swap param==0): skip L4 flip/DMA
+    (0x60d94, '000094e5', '7080bde8'),
+)
+
+FB_PATCH_PRESETS = {
+    # 3-FB Layout 2: L5=0x60000000, L4=0x60232800, L3=0x602EE000;
+    # frees 0x600BB800..0x602327FF (1,500 KiB incl. 1 MiB aligned 0x60100000..0x601FFFFF).
+    '3fb-l2': (
+        *_fb_table_patches(0x602EE000, 0x60232800, 0x60232800, 0x60000000),
+        *_THREE_FB_SWAP_COMMON,
+    ),
+    # 3-FB Layout 1: L5=0x60000000, L4=0x600BB800, L3=0x60177000;
+    # frees contiguous 0x60232800..0x603A97FF (1,500 KiB).
+    '3fb-l1': (
+        *_fb_table_patches(0x60177000, 0x600BB800, 0x600BB800, 0x60000000),
+        *_THREE_FB_SWAP_COMMON,
+    ),
+    # 4-FB (1+2+1): L5=0x60000000 (1-buf), L4=0x600BB800/0x60177000 (2-buf+DMA), L3=0x60232800 (1-buf);
+    # frees contiguous 0x602EE000..0x603A97FF (750 KiB).
+    '4fb': (
+        *_fb_table_patches(0x60232800, 0x600BB800, 0x60177000, 0x60000000),
+        # FUN_60460b44 (swap_fn): return pop {r4-r8, pc} at 0x60460c68 after L4 swap & DMA copy
+        (0x60c68, '040094e5', 'f081bde8'),
+        *_L5_SINGLE_COMMON,
+    ),
+    # 5-FB-FXP: stock dual-buffered L4 (0x600BB800/0x602EE000) + L3 (0x60177000) + single-buffered L5 (0x60000000);
+    # when FXP hijacks fullscreen L5 (0x60000000), L3/L4/L6 pause and 0x60177000..0x603A97FF (2.25 MB) acts as FXP Arena.
+    '5fb-fxp': (
+        *_fb_table_patches(0x60177000, 0x600BB800, 0x602EE000, 0x60000000),
+        (0x60c68, '040094e5', 'f081bde8'),
+        *_L5_SINGLE_COMMON,
+    ),
+}
+THREE_FB_PATCHES = FB_PATCH_PRESETS['3fb-l2']
+THREE_FB_SQ9PD_PATCHES = (
+    # sq9pd SWR exit clear (0x60492e88 Thumb): return pop {r4, r5, r7, pc} after clearing 0x60000000
+    (0x92e96, '0548', 'b0bd'),
+)
+
 def crc_ascii(payload: bytes) -> bytes:
     return f'{zlib.crc32(payload + SFL_MAGIC) & 0xFFFFFFFF:08X}'.encode('ascii')
+
+def apply_byte_patch(img: bytearray, off: int, orig: bytes, new: bytes, label: str) -> None:
+    assert len(orig) == len(new), f'{label} 补丁长度不一致'
+    cur = bytes(img[off:off + len(orig)])
+    assert cur == orig, f'{label} {off:#x} 原字节不符: 期望 {orig.hex()} 实际 {cur.hex()}'
+    img[off:off + len(orig)] = new
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--payload', default=None, help='payload.bin@fileoff')
     ap.add_argument('--s2', default=None, help='stage2.bin(镜像尾追加, 实验性: 需先验证加载机制)')
+    ap.add_argument('--blob', action='append', default=[], help='off:file.bin(数据注入到镜像内 0xFF 空洞, 不改任何代码; 供 hook 跳转目标用)')
     ap.add_argument('--hook', action='append', default=[], help='off:orig_hex:new_hex (原字节校验+替换)')
     ap.add_argument('--no-sq9pd', action='store_true', help='跳过 sq9pd SWR/自定义按钮基础补丁')
+    ap.add_argument('--three-fb', action='store_const', const='3fb-l2', dest='fb_layout',
+                    help='启用 3 帧单缓冲 Layout-2 补丁 (等价于 --fb-layout 3fb-l2)')
+    ap.add_argument('--fb-layout', choices=tuple(FB_PATCH_PRESETS), default=None,
+                    help='选择显存缩减布局: 3fb-l2 (释放中间1.5M), 3fb-l1 (释放底部连续1.5M), 4fb (1+2+1保留L4双缓冲,释放750K), 5fb-fxp (保持双缓冲L4, 释放L5影子给FXP全屏劫持)')
     ap.add_argument('-o', '--out', required=True)
     args = ap.parse_args()
 
@@ -61,6 +141,16 @@ def main():
         img[off:off + len(data)] = data
         print(f'[+] payload {len(data)} 字节 @ {off:#x} (运行时 {0x60400000+off:#x})')
 
+    # 1b) 数据注入到镜像内空洞(hook 载荷用; boot 搬运整个原厂窗口, 无尾追加风险)
+    for bl in args.blob:
+        off_s, fpath = bl.split(':', 1)
+        off = int(off_s, 0)
+        data = pathlib.Path(fpath).read_bytes()
+        hole = img[off:off + len(data)]
+        assert all(b == 0xFF for b in hole), f'blob {off:#x} 目标区非全 0xFF'
+        img[off:off + len(data)] = data
+        print(f'[+] blob {len(data)} 字节 @ {off:#x} (运行时 {0x60400000+off:#x})')
+
     # 2) Stage2 镜像尾追加(实验路径: 更新器/boot 是否跟随新长度未验证)
     if args.s2:
         s2 = pathlib.Path(args.s2).read_bytes()
@@ -73,11 +163,16 @@ def main():
     for h in args.hook:
         off_s, orig_s, new_s = h.split(':')
         off, orig, new = int(off_s, 0), bytes.fromhex(orig_s), bytes.fromhex(new_s)
-        assert len(orig) == len(new), '钩子补丁长度不一致'
-        cur = bytes(img[off:off + len(orig)])
-        assert cur == orig, f'钩子 {off:#x} 原字节不符: 期望 {orig.hex()} 实际 {cur.hex()}'
-        img[off:off + len(orig)] = new
+        apply_byte_patch(img, off, orig, new, '钩子')
         print(f'[+] hook {off:#x}: {orig.hex()} -> {new.hex()}')
+
+    # 3b) 可选显存缩减补丁(仅 --three-fb / --fb-layout 启用)
+    if args.fb_layout:
+        fb_patches = FB_PATCH_PRESETS[args.fb_layout] + (() if args.no_sq9pd else THREE_FB_SQ9PD_PATCHES)
+        for off, orig_s, new_s in fb_patches:
+            orig, new = bytes.fromhex(orig_s), bytes.fromhex(new_s)
+            apply_byte_patch(img, off, orig, new, args.fb_layout)
+        print(f'[+] 已应用 --fb-layout {args.fb_layout} 补丁 ({len(fb_patches)} 处)')
 
     if args.payload:
         call, = struct.unpack_from('<I', img, FUNC_TILE_CALL)
@@ -91,7 +186,7 @@ def main():
         if call >> 24 != 0xeb or not (payload_start <= target < payload_end or in_tail):
             ap.error('FUNC tile pixels can only be reused with the stock draw call redirected to a payload entry')
 
-    assert bytes(img) != pristine or not (args.payload or args.s2 or args.hook), '无任何改动?'
+    assert bytes(img) != pristine or not (args.payload or args.s2 or args.hook or args.fb_layout), '无任何改动?'
 
     # 4) 重封包(在临时目录副本上进行, 不污染 work/dec/display 原始解包)
     out = pathlib.Path(args.out).resolve()
