@@ -23,5 +23,3 @@ __pycache__/
 *.srec
 *.gpr
 *.rep/
-# FXP 整机模拟测试读取的 DISPLAY 基线表所在的独立检出，不在本仓库发布
-/ftx1-firmware/

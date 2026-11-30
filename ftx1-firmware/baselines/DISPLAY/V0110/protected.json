@@ -1,0 +1,87 @@
+{
+ "module": "DISPLAY",
+ "version": "V0110",
+ "space": "image (image_base 0x60400000)",
+ "regions": [
+  {
+   "start": "0x60400000",
+   "end": "0x60402B40",
+   "what": "重定位桩（含复位向量、三键探针 0x60400B58、选槽 0x60400C04）",
+   "safety": "S4"
+  },
+  {
+   "start": "0x60415B44",
+   "end": "0x60415BA4",
+   "what": "config 初始化",
+   "safety": "S4"
+  },
+  {
+   "start": "0x60414140",
+   "end": "0x6041415C",
+   "what": "关机路径清守卫 0x3FEFB018（0x60414158 str r1,[r0,#0x18]）",
+   "safety": "S4"
+  },
+  {
+   "start": "0x60423F74",
+   "end": "0x60423F78",
+   "what": "标签预检门",
+   "safety": "S13"
+  },
+  {
+   "start": "0x6040580C",
+   "end": "0x60406C50",
+   "what": "NOR 擦/写/读包装 0x6040580C–0x60405CC0 与命令分发 0x60406B2C–0x60406C50 之间的整段（S5）",
+   "safety": "S5"
+  },
+  {
+   "start": "0x604CA62C",
+   "end": "0x604CA630",
+   "what": "DISPLAY 自更新作业入口（只允许 experimental 中经审批的改动）",
+   "safety": "S6"
+  },
+  {
+   "start": "0x6040F898",
+   "end": "0x6040F8C0",
+   "what": "工厂自克隆函数（入口至首个返回）",
+   "safety": "S1"
+  }
+ ],
+ "nor_regions": [
+  {
+   "start": "0x000000",
+   "end": "0x3C0000",
+   "what": "一级引导镜像（三键入口）",
+   "safety": "S1"
+  },
+  {
+   "start": "0x3C0000",
+   "end": "0x3D0000",
+   "what": "引导头",
+   "safety": "S1"
+  },
+  {
+   "start": "0x3D0000",
+   "end": "0x3E0000",
+   "what": "设置记录",
+   "safety": "S3"
+  },
+  {
+   "start": "0x3E0000",
+   "end": "0x400000",
+   "what": "槽 A/B 头",
+   "safety": "S3"
+  }
+ ],
+ "evidence": [
+  "modules/DISPLAY/V0110/topics/nor-layout/REPORT.md",
+  "modules/DISPLAY/V0110/topics/bootmode/REPORT.md",
+  "modules/DISPLAY/V0110/topics/bootmode/REPORT.md §6.3"
+ ],
+ "todo": "NOR 包装函数的精确边界需按函数逐个补全；当前用覆盖 0x6040580C–0x60406C50 的保守区间；结束地址按首个返回指令估计，多返回点函数可能更长",
+ "runtime_rules": [
+  "不得改变 RAM 描述块 0x60000000 的布局与槽头格式（选槽与引导依赖）",
+  "不得在 config[2]==2（更新模式）时直接启动更新作业",
+  "不得在非关机路径清 0x3FEFB018 守卫字",
+  "不得以 addr < 0x2D0000 或 0x3C0000–0x3CFFFF 调用 NOR 擦写包装函数（S1、S5）"
+ ]
+}

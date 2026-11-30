@@ -19,6 +19,7 @@ FXP（FTX-1 Extension Platform）把 DISPLAY 与 MAIN 各打一次补丁，之�
 | `fxp/build_fxp_display.py`、`fxp/build_fxp_main.py`、`fxp/build_fxp_release.py` | 固件构建与发布打包 |
 | `patch/` | FXP 直接引用的文件：`merge_display.py`、`build_ft8_menu.py`、`build_ft8_main.py`、`sq9pd_apply.py`、`payload/cw_skimmer.*`、`gen_cw_skimmer_tables.py`、`test_cw_skimmer_host.py` 和整机模拟器 `vm/ftx1vm/` |
 | `docs/fxp/`、`docs/ai-workflow/fxp-*` | 设计文档与开发工作流记录 |
+| `ftx1-firmware/baselines/DISPLAY/V0110/protected.json` | DISPLAY V01-10 原厂镜像的受保护区间表。DISPLAY 构建用它核对受保护区间未被改动，整机模拟测试也读取它 |
 | `work/tools/`、`work/dec/`、`work/fw/`、`work/ft8_lib/` | 复现者准备的工具链、解包后的原厂镜像和 FT8 库，均被 Git 忽略 |
 | `work/fxp_build/`、`outputs/fxp-v2.0/` | 默认的构建目录和发布产物，被 Git 忽略 |
 
@@ -96,13 +97,12 @@ $py = (Resolve-Path '.venv/Scripts/python.exe').Path
 | `fxp/tests/test_ft4_js8_fxp.py` | FT4 与 JS8 插件的宿主仿真收发。脚本不打印 PASS 行，以退出码判定 | 无 |
 | `fxp/tests/test_sstv_fxp.py` | PD290 编解码、Robot 36 独立 PCM 回放、BMP 保存、无效 BMP、CW 保护与欠载取消、定速发射 | 无 |
 | `fxp/tests/test_aprs_fxp.py` | AX.25 接收、FCS、反相音调、UI、忙退避、TX 取消与排空 | 无 |
-| `fxp/tests/test_fxp_vm.py` | Unicorn 整机模拟七步：原厂 5-FB 与 SFL 静态检查、启动、插件启动器、SPECTRUM 执行、输入接管、内存隔离、干净退出；另有 SSTV 与 SWR 插件启动 | 第 2 节的默认构建；`ftx1-firmware/baselines/DISPLAY/V0110/protected.json` |
+| `fxp/tests/test_fxp_vm.py` | Unicorn 整机模拟七步：原厂 5-FB 与 SFL 静态检查、启动、插件启动器、SPECTRUM 执行、输入接管、内存隔离、干净退出；另有 SSTV 与 SWR 插件启动 | 第 2 节的默认构建 |
 
 整机模拟器 `patch/vm/` 的原厂启动与调度回归同样适用：`patch/vm/test_boot.py` 和 `patch/vm/test_stock_scheduler.py`。
 
 ## 4. 已知限制
 
-- `test_fxp_vm.py` 读取 `ftx1-firmware/baselines/DISPLAY/V0110/protected.json`，DISPLAY 构建也用它检查受保护区间。该检出不在本仓库内，路径已被 Git 忽略。文件不存在时构建跳过这项检查，整机模拟测试无法运行。
 - 发布脚本在 `outputs/uv-wide-usa-mars/FTX-1_MAIN_V0113.SFL` 存在时追加构建对应的 MAIN 变体。本仓库不提供该基线，上表不含它。
 - 以上均为离线结果。实机刷写与射频测量由设备持有人安排。
 
