@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ONLY outputs/fxp-v2.0/sd/FTX-1/PLUGINS/CW.FXP (ABI 0x0200 / FXP2)."""
+"""Build ONLY outputs/fxp-v2.1-dev/sd/FTX-1/PLUGINS/CW.FXP (ABI 0x0201 / FXP2)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ FXP_DIR = ROOT / "fxp"
 CW_DIR = Path(__file__).resolve().parent
 PATCH_PAYLOAD = ROOT / "patch/payload"
 ZIG = ROOT / "work/tools/zig-x86_64-windows-0.14.1/zig.exe"
-SDK_OUT = ROOT / "outputs/fxp-v2.0/sdk"
-OUT_FXP = ROOT / "outputs/fxp-v2.0/sd/FTX-1/PLUGINS/CW.FXP"
+SDK_OUT = ROOT / "outputs/fxp-v2.1-dev/sdk"
+OUT_FXP = ROOT / "outputs/fxp-v2.1-dev/sd/FTX-1/PLUGINS/CW.FXP"
 
 
 def build_cw_v2(out_fxp: Path, bdir: Path, sdk_libs: tuple[Path, Path]) -> None:

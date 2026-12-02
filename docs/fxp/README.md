@@ -1,8 +1,8 @@
-# FXP v2.0 插件平台
+# FXP v2.1-dev 插件平台
 
-FXP（FTX-1 Extension Platform）把 DISPLAY 与 MAIN 各打一次补丁，之后功能以 SD 卡上的 `.FXP` 插件按需加载。V2.0 的容器为 `FXP2` v3，ABI 为 `0x0200`，插件只有一个线性入口 `int plugin_main(const struct fxp_v2_ctx *k)`。固件只保留与原厂地址耦合的硬件底座、空闲内存交付、双缓冲绘图和发射保护；内存划分、线程、栈和界面都由插件自己管理。适用基线是日版 DISPLAY V01-10 与 MAIN V01-13。设计原理见 [FXP_V2_0_DESIGN.md](FXP_V2_0_DESIGN.md)。
+FXP（FTX-1 Extension Platform）把 DISPLAY 与 MAIN 各打一次补丁，之后功能以 SD 卡上的 `.FXP` 插件按需加载。当前版本为 **v2.1-dev**（容器 `FXP2` v3，ABI `0x0201`），插件只有一个线性入口 `int plugin_main(const struct fxp_v2_ctx *k)`。固件只保留与原厂地址耦合的硬件底座、空闲内存交付、双缓冲绘图、NORTi 按任务 VFP/NEON 上下文切换、23 阶半带抽取/插值滤波与发射保护；内存划分、线程、栈和界面都由插件自己管理。适用基线是日版 DISPLAY V01-10 与 MAIN V01-13。设计原理见 [FXP_V2_0_DESIGN.md](FXP_V2_0_DESIGN.md)。
 
-仓库内的插件有 SPECTRUM（参考插件）、CW Skimmer、FT8/FT4/JS8、SSTV、SWR 扫描和 HF APRS。本页的构建与回归全部是离线验证，在宿主仿真器和 Unicorn 整机模拟上完成。SSTV 与 SWR 的实机链路尚未验证，其余插件的实机表现以设备持有人的实测为准。
+仓库内的插件有 SPECTRUM（参考插件）、CW Skimmer、FT8/FT4/JS8（含三轮串行干扰消除深度解码 `ft8_deep`、WSJT-X 2500 Hz 校准 SNR、Full Auto 与通联日志浏览）、SSTV、SWR 扫描和 HF APRS。本页的构建与回归全部是离线验证，在宿主仿真器和 Unicorn 整机模拟上完成。SSTV 与 SWR 的实机链路尚未验证，其余插件的实机表现以设备持有人的实测为准。
 
 ## 目录结构
 
@@ -21,7 +21,7 @@ FXP（FTX-1 Extension Platform）把 DISPLAY 与 MAIN 各打一次补丁，之�
 | `docs/fxp/`、`docs/ai-workflow/fxp-*` | 设计文档与开发工作流记录 |
 | `ftx1-firmware/baselines/DISPLAY/V0110/protected.json` | DISPLAY V01-10 原厂镜像的受保护区间表。DISPLAY 构建用它核对受保护区间未被改动，整机模拟测试也读取它 |
 | `work/tools/`、`work/dec/`、`work/fw/`、`work/ft8_lib/` | 复现者准备的工具链、解包后的原厂镜像和 FT8 库，均被 Git 忽略 |
-| `work/fxp_build/`、`outputs/fxp-v2.0/` | 默认的构建目录和发布产物，被 Git 忽略 |
+| `work/fxp_build/`、`outputs/fxp-v2.1-dev/` | 默认的构建目录和发布产物，被 Git 忽略 |
 
 ## 1. 准备环境与输入
 
@@ -33,7 +33,7 @@ FXP（FTX-1 Extension Platform）把 DISPLAY 与 MAIN 各打一次补丁，之�
 
 ## 2. 构建
 
-从仓库根目录运行。默认写入 `outputs/fxp-v2.0/`，中间文件在 `work/fxp_build/`，可用 `--out-dir` 和 `--build-dir` 改到别处。
+从仓库根目录运行。默认写入 `outputs/fxp-v2.1-dev/`，中间文件在 `work/fxp_build/`，可用 `--out-dir` 和 `--build-dir` 改到别处。
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'
@@ -42,15 +42,15 @@ $py = (Resolve-Path '.venv/Scripts/python.exe').Path
 & $py -B fxp/build_fxp_release.py
 ~~~
 
-`outputs/fxp-v2.0/` 包含以下内容。
+`outputs/fxp-v2.1-dev/` 包含以下内容。
 
 | 文件 | 内容 |
 | --- | --- |
-| `FTX-1_DISPLAY_V0110.SFL`、`FTX-1_MAIN_V0113.SFL` | 配套的 DISPLAY 与 MAIN 固件（`FXP2` v3，ABI `0x0200`） |
+| `FTX-1_DISPLAY_V0110.SFL`、`FTX-1_MAIN_V0113.SFL` | 配套的 DISPLAY 与 MAIN 固件（`FXP2` v3，ABI `0x0201`） |
 | `sdk/libfxp_sdk_rt.a`、`sdk/libfxp_tlsf.a` | 供插件静态链接的运行时与 TLSF 分配器 |
 | `sd/FTX-1/PLUGINS/SPECTRUM.FXP` | 参考插件 |
 | `sd/FTX-1/PLUGINS/CW.FXP` | CW Skimmer：0–3 kHz 多通道 CW 解码与 CW 收发 |
-| `sd/FTX-1/PLUGINS/FT8.FXP`、`sd/FTX-1/PLUGINS/DATA/ft8/JSC/` | FT8、FT4 与 JS8 Normal 收发，以及 JS8 接收字典 |
+| `sd/FTX-1/PLUGINS/FT8.FXP`、`sd/FTX-1/PLUGINS/DATA/ft8/JSC/` | FT8（含 `ft8_deep` 深度解码、WSJT-X 校准 SNR、Full Auto 与日志浏览）、FT4 与 JS8 Normal 收发，以及 JS8 接收字典 |
 | `sd/FTX-1/PLUGINS/SSTV.FXP` | SSTV 八模式收发（Robot 36、Martin M1/M2、Scottie S1/S2、PD120、PD180、PD290） |
 | `sd/FTX-1/PLUGINS/SWR.FXP` | SWR 101 点扫频、最低点调谐与 CSV 导出 |
 | `sd/FTX-1/PLUGINS/APRS.FXP` | HF APRS 300 波特 AX.25 接收、解码和手动发射 |
@@ -60,14 +60,14 @@ $py = (Resolve-Path '.venv/Scripts/python.exe').Path
 
 | 产物 | SHA-256 |
 | --- | --- |
-| FTX-1_DISPLAY_V0110.SFL | `82353e0996c5654e73a5d96eb78b29aa0e81763e5858386033518f81afc825e0` |
-| FTX-1_MAIN_V0113.SFL | `366558e92f148f63f2b84c07e93e1473340b1ed6cf4e514eb5630e686fbd984a` |
-| SPECTRUM.FXP | `84c45211bf06201d52deb0653b1abca756ac7b33dc87f8f36ecf09a7e12b7408` |
-| CW.FXP | `f6ae3165e644086d68b9d8966663167fcddb19ec24fc2469670775aec90e0ac8` |
-| FT8.FXP | `c295bd3d0374d0d541320a2f37fa6bf1b75c8bfb9607229d3f66daaa63eff649` |
-| SSTV.FXP | `88094c6a4d0731605e79c30ad0af0a16993e29bcd16c5ed8f2c4fa02c21caa1b` |
-| SWR.FXP | `a7f96d9f368e0317057f461b9707d1c8c8c8c056ae8d95190ad1004e9e6d1263` |
-| APRS.FXP | `1000b021a1a1a3d1963377e1599191922b1ba80b9380de50fd1519d59f5ae2e3` |
+| FTX-1_DISPLAY_V0110.SFL | `bd1c082c5b7ad8a4e2aed284c5a924eee3c210a628f05fd86669ad73129cca92` |
+| FTX-1_MAIN_V0113.SFL | `a9e9908ba30824bf4dca8f280a70ebbe4a40a471efc98ab08e6c68738b6b717d` |
+| SPECTRUM.FXP | `cc5bb9b13c7341337a176f0f804adbae1040aed8d06f65b6313559c9466c9d1c` |
+| CW.FXP | `bd1d0e15fc53af50e85aeb32e4b251980eed2015afc2251275835da20470b6ef` |
+| FT8.FXP | `18e1d1af2e2eb62b07e96462fa15f636749748340ed468720ff482cb3dccd6b3` |
+| SSTV.FXP | `572713144f67150183f5fa4f841d3026149286145cc04b8df01de446d37f3f00` |
+| SWR.FXP | `8be33b0f6dfcbe6a38b9ebafd4e6472bcb4b9ab146c48b5b05d34e659aba3d9d` |
+| APRS.FXP | `ae88e0ed4dcf1c6dbbe5207ad717724f466158da107cbd4ebe5104e8074560d3` |
 | libfxp_sdk_rt.a | `95a915b32fe63e617003093d514360c9a37d7d81d5fda015e48614c05a48936d` |
 | libfxp_tlsf.a | `86896af440903e00f765d4e634e2e7639b0a30a980581798bfe05b9274eb5f3d` |
 
@@ -79,6 +79,7 @@ $py = (Resolve-Path '.venv/Scripts/python.exe').Path
 & $py -B fxp/tests/test_fxp_platform.py
 & $py -B fxp/tests/test_fxp_main.py
 & $py -B fxp/tests/test_fxp_tx.py
+& $py -B fxp/tests/test_cw_fxp.py
 & $py -B patch/test_cw_skimmer_host.py
 & $py -B fxp/tests/test_ft8_fxp.py
 & $py -B fxp/tests/test_ft4_js8_fxp.py
@@ -108,7 +109,7 @@ $py = (Resolve-Path '.venv/Scripts/python.exe').Path
 
 ## 5. 使用
 
-把 `outputs/fxp-v2.0/sd/FTX-1/` 整个目录复制到 SD 卡根目录，得到 `FTX-1/PLUGINS/*.FXP` 和 `FTX-1/PLUGINS/DATA/`。两份 SFL 按 Yaesu 原厂更新流程刷入，更新手册的链接见[复现指南第 5 节](../reproduce.md#5-逆向实验分支与实机状态)。插件从电台的 `FUNC → PLUGINS` 菜单启动，各插件的操作见发布目录里的 `README.md`。
+把 `outputs/fxp-v2.1-dev/sd/FTX-1/` 整个目录复制到 SD 卡根目录，得到 `FTX-1/PLUGINS/*.FXP` 和 `FTX-1/PLUGINS/DATA/`。两份 SFL 按 Yaesu 原厂更新流程刷入，更新手册的链接见[复现指南第 5 节](../reproduce.md#5-逆向实验分支与实机状态)。插件从电台的 `FUNC → PLUGINS` 菜单启动，各插件的操作见发布目录里的 `README.md`。
 
 ## 设计文档
 

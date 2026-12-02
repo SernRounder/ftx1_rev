@@ -158,7 +158,7 @@ def run_modes(work: Path, source: Path | None, wsjtx: Path | None, js8call: Path
                         sim, 650, 50), "JS8 first frame did not queue the continuation"
         first_slot = app.ft8_sim_utc_ms() // JS8_PERIOD
         offset = app.ft8_app_tx_offset_hz()
-        sim.sim_dial(2, 2)
+        sim.sim_dial(0, 2)  # FXP_DIAL_MAIN adjusts audio frequency offset
         assert wait_for(lambda: app.ft8_sim_tx_hz() != offset, sim)
         assert app.ft8_app_tx_offset_hz() == offset, "JS8 continuation changed audio frequency"
         assert wait_for(lambda: sim.sim_tx_begin_count() == before + 2 and app.ft8_sim_tx_phase() == 0,

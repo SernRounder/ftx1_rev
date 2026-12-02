@@ -182,6 +182,42 @@ _fxp_main_telem_byte:
     and #6,r2
     cmp #2,r2
     bne.b 1f
+    /* During active RF TX (TX_REASON != 0), interleave live PO (101..126),
+     * live SWR (0xA0..0xBF), and SET power (0..100) at ~50 ms cadence so
+     * plugins always show both PO and SWR regardless of front-panel meter. */
+    mov.l #0x17b54,r3
+    movu.b [r3],r3
+    cmp #0,r3
+    beq.b 7f
+    mov.l [r14],r2
+    shlr #9,r2
+    and #3,r2
+    cmp #3,r2
+    beq.b 1f
+    cmp #1,r2
+    beq.b 8f
+    /* Live PO meter: r1 = spa_present (0/1) on entry */
+    mov.l #_stock_meter_po,r14
+    cmp #0,r1
+    beq.b 9f
+    mov.l #_stock_meter_po_spa,r14
+9:
+    jsr r14
+    movu.b r1,r1
+    mul #26,r1
+    shlr #8,r1
+    min #25,r1
+    add #101,r1
+    rts
+8:
+    /* Live SWR meter during TX (channel 1 -> 0xA0..0xBF) */
+    push.l r6
+    mov.l #1,r6
+    cmp #0,r1
+    beq.b 5f
+    mov.l #_stock_meter_swr_spa,r14
+    bra.b 4f
+7:
     mov.l [r14],r2
     btst #10,r2
     bne.b 2f

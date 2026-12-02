@@ -52,6 +52,18 @@ vector_fxp_pool_hook:
 .global vector_fxp_fb_get
 vector_fxp_fb_get:
     b fxp_fb_get
+.global vector_fxp_scope_capture
+vector_fxp_scope_capture:
+    b fxp_scope_capture
+.global vector_fxp_vfp_irq_sw
+vector_fxp_vfp_irq_sw:
+    b fxp_vfp_irq_sw
+.global vector_fxp_vfp_svc_sw
+vector_fxp_vfp_svc_sw:
+    b fxp_vfp_svc_sw
+.global vector_fxp_vfp_ext_sw
+vector_fxp_vfp_ext_sw:
+    b fxp_vfp_ext_sw
 
 /* Stage 1 (in 10,970 B HOLE @ 0x6052C670): custom label & VFPv3-D32 NEON trampoline */
 .section .fxp_custom_label,"ax",%progbits
@@ -104,13 +116,159 @@ func_menu_tile:
 
 .section .fxp_stage1,"ax",%progbits
 
-/* Safe NEON/VFPv3-D32 wrapper: preserves CPACR/FPEXC/FPSCR/d0-d31 across calls */
+/* Safe per-task NEON/VFPv3-D32 wrapper: registers current NORTi task for
+ * automatic context save/restore across NORTi IRQ/SVC/EXT task switches.
+ * Falls back to single-task stack preservation if VFP_STATE is uninitialized
+ * or NORTi curr_tid == 0 (e.g., pre-RTOS / single-threaded VM). */
 .global fxp_vfp_call
 .type fxp_vfp_call,%function
 fxp_vfp_call:
     push {r4-r10, lr}
     mov r8, r0
     mov r9, r1
+    ldr r4, =0x607be800          /* FXP_VFP_STATE_BASE */
+    ldr r0, [r4, #0]
+    ldr r1, =0x56465032          /* "VFP2" */
+    cmp r0, r1
+    bne .Lvfp_single
+    ldr r0, =0x608bfe10          /* NORTi curr_tid */
+    ldrb r5, [r0]
+    cmp r5, #0
+    beq .Lvfp_single
+
+    mrs r7, cpsr
+    cpsid i
+
+    /* Already registered on this tid (nested call)? */
+    add r3, r4, #0x20
+    ldrb r6, [r3, r5]
+    cmp r6, #6
+    blo .Lvfp_nested
+
+    /* Allocate a free VFP slot 0..5 */
+    add r3, r4, #0x14
+    mov r6, #0
+.Lvfp_find_slot:
+    ldrb r0, [r3, r6]
+    cmp r0, #0
+    beq .Lvfp_got_slot
+    add r6, r6, #1
+    cmp r6, #6
+    blo .Lvfp_find_slot
+    msr cpsr_c, r7
+    b .Lvfp_single
+
+.Lvfp_got_slot:
+    ldr r10, [r4, #4]            /* active_cnt */
+    cmp r10, #0
+    bne .Lvfp_already_on
+
+    /* First active VFP task: save stock CPACR & FPEXC and enable VFP/NEON */
+    mrc p15, 0, r0, c1, c0, 2
+    str r0, [r4, #0x0c]
+    orr r1, r0, #0x00f00000
+    mcr p15, 0, r1, c1, c0, 2
+    isb
+    mrc p15, 0, r1, c1, c0, 2
+    tst r1, #0x00f00000
+    beq .Lvfp_no_hw
+    vmrs r0, fpexc
+    str r0, [r4, #0x10]
+    mov r1, #0x40000000
+    vmsr fpexc, r1
+    b .Lvfp_claim_slot
+
+.Lvfp_already_on:
+    /* Ensure VFP is enabled, then flush previous hardware owner if different */
+    mrc p15, 0, r1, c1, c0, 2
+    orr r1, r1, #0x00f00000
+    mcr p15, 0, r1, c1, c0, 2
+    isb
+    mov r1, #0x40000000
+    vmsr fpexc, r1
+
+    ldr r0, [r4, #8]             /* owner_tid */
+    cmp r0, #0
+    beq .Lvfp_claim_slot
+    cmp r0, r5
+    beq .Lvfp_claim_slot
+    and r0, r0, #0xff
+    add r3, r4, #0x20
+    ldrb r2, [r3, r0]            /* s_old */
+    cmp r2, #6
+    bhs .Lvfp_claim_slot
+    add r12, r4, #0x120
+    add r12, r12, r2, lsl #8
+    add r12, r12, r2, lsl #4
+    vmrs r2, fpscr
+    str r2, [r12], #8
+    vstmia r12!, {d0-d15}
+    vstmia r12!, {d16-d31}
+
+.Lvfp_claim_slot:
+    mov r0, #1
+    add r3, r4, #0x14
+    strb r0, [r3, r6]            /* slot_used[s] = 1 */
+    add r3, r4, #0x20
+    strb r6, [r3, r5]            /* tid_to_slot[cur_tid] = s */
+    str r5, [r4, #8]             /* owner_tid = cur_tid */
+    add r10, r10, #1
+    str r10, [r4, #4]            /* active_cnt++ */
+    mov r0, #0
+    vmsr fpscr, r0
+    msr cpsr_c, r7
+
+    mov r0, r9
+    blx r8
+    mov r9, r0
+
+    mrs r7, cpsr
+    cpsid i
+    mov r0, #0xff
+    add r3, r4, #0x20
+    strb r0, [r3, r5]            /* tid_to_slot[cur_tid] = 0xFF */
+    mov r0, #0
+    add r3, r4, #0x14
+    strb r0, [r3, r6]            /* slot_used[s] = 0 */
+    ldr r1, [r4, #8]
+    cmp r1, r5
+    streq r0, [r4, #8]           /* if owner_tid == cur_tid: owner_tid = 0 */
+    ldr r10, [r4, #4]
+    subs r10, r10, #1
+    movmi r10, #0
+    str r10, [r4, #4]
+    bne .Lvfp_leave_done
+    ldr r0, [r4, #0x10]
+    vmsr fpexc, r0
+    ldr r0, [r4, #0x0c]
+    mcr p15, 0, r0, c1, c0, 2
+    isb
+.Lvfp_leave_done:
+    msr cpsr_c, r7
+    mov r0, r9
+    pop {r4-r10, pc}
+
+.Lvfp_nested:
+    msr cpsr_c, r7
+    vmrs r6, fpscr
+    vpush {d0-d15}
+    vpush {d16-d31}
+    mov r3, #0
+    vmsr fpscr, r3
+    mov r0, r9
+    blx r8
+    vpop {d16-d31}
+    vpop {d0-d15}
+    vmsr fpscr, r6
+    pop {r4-r10, pc}
+
+.Lvfp_no_hw:
+    msr cpsr_c, r7
+    mov r0, r9
+    blx r8
+    pop {r4-r10, pc}
+
+.Lvfp_single:
     mrc p15, 0, r4, c1, c0, 2
     orr r3, r4, #0x00f00000
     mcr p15, 0, r3, c1, c0, 2
@@ -284,7 +442,9 @@ fxp_uart_readback:
     mov r0, r1
     mov r1, r2
     bl fxp_on_uart_packet
+    cmp r0, #0
     pop {r0-r5, r12, lr}
+    bxne lr
     ldr pc, =0x604c965c
 .size fxp_uart_readback, .-fxp_uart_readback
 
@@ -312,3 +472,84 @@ fxp_pool_hook:
     sub r2, r2, r1
     ldr pc, =0x6047703c
 .size fxp_pool_hook, .-fxp_pool_hook
+
+/* NORTi per-task VFP/NEON context switch hooks (zero stack usage; IRQs disabled).
+ * Preserves r0, r1, r3, r4, sp across all 3 switch sites; clobbers r2, r5, r6, r7, r12, lr. */
+.global fxp_vfp_irq_sw
+.type fxp_vfp_irq_sw,%function
+fxp_vfp_irq_sw:
+    strb r1, [r0]
+    mov r2, r1
+    ldr lr, =0x604bf704
+    b fxp_vfp_switch_common
+.size fxp_vfp_irq_sw, .-fxp_vfp_irq_sw
+
+.global fxp_vfp_svc_sw
+.type fxp_vfp_svc_sw,%function
+fxp_vfp_svc_sw:
+    ldrb r0, [r0]
+    mov r2, r0
+    ldr lr, =0x604bf884
+    b fxp_vfp_switch_common
+.size fxp_vfp_svc_sw, .-fxp_vfp_svc_sw
+
+.global fxp_vfp_ext_sw
+.type fxp_vfp_ext_sw,%function
+fxp_vfp_ext_sw:
+    strb r4, [r0]
+    mov r2, r4
+    ldr lr, =0x604bf9b8
+    b fxp_vfp_switch_common
+.size fxp_vfp_ext_sw, .-fxp_vfp_ext_sw
+
+.type fxp_vfp_switch_common,%function
+fxp_vfp_switch_common:
+    ldr r5, =0x607be800          /* FXP_VFP_STATE_BASE */
+    ldr r6, [r5, #0]             /* magic */
+    ldr r7, =0x56465032          /* "VFP2" */
+    cmp r6, r7
+    bxne lr
+    ldr r6, [r5, #4]             /* active_cnt */
+    cmp r6, #0
+    bxeq lr
+    and r2, r2, #0xff
+    add r12, r5, #0x20
+    ldrb r6, [r12, r2]           /* s_new = tid_to_slot[new_tid] */
+    cmp r6, #6
+    bxhs lr                      /* Stock non-VFP task: keep current owner intact */
+    ldr r7, [r5, #8]             /* owner_tid */
+    cmp r7, r2
+    bxeq lr                      /* Same VFP task resuming: zero save/restore */
+
+    mrc p15, 0, r12, c1, c0, 2
+    orr r12, r12, #0x00f00000
+    mcr p15, 0, r12, c1, c0, 2
+    isb
+    mov r12, #0x40000000
+    vmsr fpexc, r12
+
+    cmp r7, #0
+    beq 1f
+    and r7, r7, #0xff
+    add r12, r5, #0x20
+    ldrb r7, [r12, r7]           /* s_old = tid_to_slot[owner_tid] */
+    cmp r7, #6
+    bhs 1f
+    add r12, r5, #0x120
+    add r12, r12, r7, lsl #8
+    add r12, r12, r7, lsl #4     /* &slots[s_old] */
+    vmrs r7, fpscr
+    str r7, [r12], #8
+    vstmia r12!, {d0-d15}
+    vstmia r12!, {d16-d31}
+1:
+    add r12, r5, #0x120
+    add r12, r12, r6, lsl #8
+    add r12, r12, r6, lsl #4     /* &slots[s_new] */
+    ldr r7, [r12], #8
+    vldmia r12!, {d0-d15}
+    vldmia r12!, {d16-d31}
+    vmsr fpscr, r7
+    str r2, [r5, #8]             /* owner_tid = new_tid */
+    bx lr
+.size fxp_vfp_switch_common, .-fxp_vfp_switch_common

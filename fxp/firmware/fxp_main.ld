@@ -12,17 +12,12 @@ _stock_vfo_mode           = 0xffec670f;
 stock_e8_return           = 0xffed60f0;
 _stock_swr_prepare        = 0xffeff418;
 
-/* Stock MAIN CAT & Meter functions */
-_stock_cat_set_freq       = 0xffeb022d;
-_stock_cat_set_split      = 0xffeb0794;
-_stock_cat_set_mode       = 0xffeb2796;
-_stock_cat_set_power      = 0xffeb4ac3;
-_stock_cat_set_width      = 0xffeb5def;
-_stock_cat_set_ks         = 0xffeb1947;
-_stock_cat_km             = 0xffeb1407;
-_stock_cat_ky             = 0xffeb1a6b;
-_stock_cat_tx             = 0xffeb726d;
+/* Stock MAIN CAT engine + DISPLAY-link enqueue (unified ASCII CAT RPC) */
+_stock_cat_dispatch       = 0xffea9c5a;
+_stock_disp_enqueue       = 0xffed52b9;
 _stock_meter_alc          = 0xfff283d5;
+_stock_meter_po           = 0xfff283e4;
+_stock_meter_po_spa       = 0xfff3f15e;
 _stock_meter_swr          = 0xfff2838c;
 _stock_meter_swr_spa      = 0xfff3f19e;
 _stock_meter_vdd          = 0xfff283b7;
@@ -43,6 +38,7 @@ _sq9pd_swr_exit           = 0xfff0e3f4;
 MEMORY
 {
   CODE (rx)    : ORIGIN = 0xfff87dc2, LENGTH = 0xfff88000 - 0xfff87dc2
+  C4_CODE (rx) : ORIGIN = 0xfff7c45c, LENGTH = 0xfff7d4e4 - 0xfff7c45c
   C2_CODE (rx) : ORIGIN = 0xfff68ba0, LENGTH = 0xfff69165 - 0xfff68ba0
 }
 
@@ -59,6 +55,7 @@ SECTIONS
     *(C C.*)
     . = ALIGN(4);
   } > C2_CODE
+  .c4 : { *(.c4_text*) } > C4_CODE
   .unexpected : { *(.data*) *(.bss*) *(COMMON) } > CODE
   ASSERT(SIZEOF(.unexpected) == 0, "MAIN payload has uninitialized storage")
   /DISCARD/ : { *(.comment) *(.note*) }

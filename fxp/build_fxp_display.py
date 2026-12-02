@@ -46,6 +46,10 @@ HOOKS = (
     (0x07C448, "040084e5", False, "fxp_heap_hook"),
     (0x05FD48, "bb5c00eb", True,  "fxp_pool_hook"),
     (0x0448B8, "050050e3", False, "fxp_fb_get"),
+    (0x04500C, "e07000eb", True,  "fxp_scope_capture"),
+    (0x0BF700, "0010c0e5", False, "fxp_vfp_irq_sw"),
+    (0x0BF880, "0000d0e5", False, "fxp_vfp_svc_sw"),
+    (0x0BF9B4, "0040c0e5", False, "fxp_vfp_ext_sw"),
 )
 
 

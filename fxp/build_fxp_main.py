@@ -18,6 +18,8 @@ from build_ft8_main import (  # noqa: E402
     BASES,
     C2_CODE,
     C2_LIMIT,
+    C4_CODE,
+    C4_LIMIT,
     MAIN_APP_LIMIT,
     MAIN_CODE,
     STOCK_ZERO_END,
@@ -27,7 +29,7 @@ from build_ft8_main import (  # noqa: E402
 from sq9pd_apply import load_sq9pd_data  # noqa: E402
 
 FXP_FW_DIR = Path(__file__).resolve().parent / "firmware"
-FXP_RAM_LIMIT = 0x3F8C4
+FXP_RAM_LIMIT = 0x3F914  # 0x3F870 + sizeof(struct fxp_main_session) = 164 B
 
 HOOKS = (
     (0xFFF0CC47, "05e983f9", True, "_fxp_main_timer"),
@@ -103,9 +105,13 @@ def compile_fxp_main(toolchain: Path, build_dir: Path):
                 f"FXP C2 payload ({c2['sh_size']} B) exceeds limit ({C2_LIMIT - C2_CODE} B)"
             )
         for sec in ef.iter_sections():
-            if sec.name not in (".payload", ".c2") and (sec["sh_flags"] & 2) and sec["sh_size"]:
+            if sec.name not in (".payload", ".c2", ".c4") and (sec["sh_flags"] & 2) and sec["sh_size"]:
                 raise ValueError(f"Unexpected loadable section {sec.name}")
 
+        c4 = ef.get_section_by_name(".c4")
+        if not c4 or c4["sh_addr"] != C4_CODE or not 0 < c4["sh_size"] <= C4_LIMIT - C4_CODE:
+            raise ValueError("Unexpected C4 payload address or size")
+        c4_data = c4.data()
         payload_data = payload.data()
         c2_data = c2.data()
         symtab = ef.get_section_by_name(".symtab")
@@ -143,15 +149,15 @@ def compile_fxp_main(toolchain: Path, build_dir: Path):
         for address, old_hex, new_hex in BTN_COUNT_EDITS:
             edits[address] = (bytes.fromhex(old_hex), bytes.fromhex(new_hex))
 
-        return payload_data, c2_data, edits
+        return payload_data, c2_data, c4_data, edits
 
 
 def build_main_sfl(baseline_path: Path, out_path: Path, toolchain: Path, build_dir: Path) -> None:
     baseline = baseline_path.read_bytes()
     if hashlib.sha256(baseline).hexdigest() not in BASES:
         raise ValueError(f"Unsupported MAIN V01-13 baseline: {baseline_path}")
-    payload_data, c2_data, edits = compile_fxp_main(toolchain, build_dir)
-    pack_image(baseline, out_path, payload_data, c2_data, edits)
+    payload_data, c2_data, c4_data, edits = compile_fxp_main(toolchain, build_dir)
+    pack_image(baseline, out_path, payload_data, c2_data, edits, c4_payload=c4_data)
 
 
 def main():

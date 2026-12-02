@@ -109,15 +109,18 @@ struct fxp_audio_ops {
 
 struct fxp_radio_ops {
     void (*get_state)(struct fxp_radio_state *out);
-    int  (*set_freq_hz)(uint8_t vfo, uint64_t hz);
-    int  (*set_mode)(uint8_t vfo, uint8_t mode);
-    int  (*set_filter_hz)(uint16_t hz);
-    int  (*set_tx_power_dw)(uint16_t deciwatts);
-    int  (*set_split_hz)(int enabled, uint64_t tx_vfo_hz);
-    int  (*cw_key)(int down, uint8_t wpm);
-    int  (*cw_send_text)(const char *ascii, uint8_t wpm);
-    void (*cw_abort)(void);
-    int  (*swr_open)(uint8_t span_idx);
+    int  (*get_tx_meter)(uint8_t *power_level, uint16_t *swr_x100);
+    /* Unified internal DISPLAY <-> MAIN ASCII CAT RPC, not an external CAT port.
+     * MAIN decides which command forms are permitted; unsupported commands are
+     * rejected. A fire-and-forget return is not confirmation that MAIN executed it.
+     *   cmd        : ASCII CAT ending with ';' (3..55 bytes), e.g. "SS05;".
+     *   resp_out   : response buffer, or NULL for a fire-and-forget SET.
+     *   resp_cap   : size of resp_out (response is always NUL-terminated).
+     *   timeout_ms : max wait for MAIN's 0x43 reply (0 -> 200 ms default when resp_out given).
+     * Returns >0 = response byte count, 0 = queued/OK (no response),
+     *         -1 = MAIN CAT error ("?;"), -2 = timeout, -3 = invalid argument. */
+    int  (*cat_cmd)(const char *cmd, char *resp_out, size_t resp_cap, uint32_t timeout_ms);
+    void (*cw_abort)(void); /* P0 "KY00;" + "TX0;" and purge queued CW chunks */
     int  (*swr_start)(uint8_t span_idx);
     int  (*swr_stop)(void);
     int  (*swr_close)(void);
@@ -138,9 +141,16 @@ struct fxp_fs_ops {
     int         (*closedir)(fxp_dir_t *d);
 };
 
+/* Raw SDR/RSPI2 800-bin RF spectrum capture stream (control/SPAN via radio.cat_cmd "SS..."). */
+struct fxp_scope_ops {
+    void (*rx_enable)(int enabled, int notify_flgid, uint32_t notify_bit);
+    int  (*rx_read)(struct fxp_scope_frame *out); /* 1 if frame copied, 0 if ring empty */
+    void (*get_info)(uint32_t *out_total_frames, uint32_t *out_dropped_frames);
+};
+
 /* Trusted Single-Plugin Exokernel Context passed into plugin_main(k). */
 struct fxp_v2_ctx {
-    uint32_t                   abi_version; /* FXP_ABI_VERSION (0x0200) */
+    uint32_t                   abi_version; /* FXP_ABI_VERSION (0x0201) */
     uint32_t                   struct_size; /* sizeof(struct fxp_v2_ctx) */
     const struct fxp_mem_span *mem;         /* Raw free memory regions */
     size_t                     mem_count;
@@ -156,12 +166,134 @@ struct fxp_v2_ctx {
     struct fxp_audio_ops audio;
     struct fxp_radio_ops radio;
     struct fxp_fs_ops    fs;
+    struct fxp_scope_ops scope;
 };
+
+static inline int fxp_has_scope(const struct fxp_v2_ctx *k)
+{
+    return k && k->struct_size >= __builtin_offsetof(struct fxp_v2_ctx, scope) + sizeof(k->scope) &&
+           k->scope.rx_enable != NULL && k->scope.rx_read != NULL;
+}
 
 typedef int (*fxp_v2_main_fn)(const struct fxp_v2_ctx *k);
 
+/* ---- Header-only CAT helpers (zero vtable bloat, freestanding, no libc) ----
+ * Every helper is a thin ASCII formatter over k->radio.cat_cmd(). */
+
+static inline void fxp_cat_put_dec9(char *p, uint64_t v)
+{
+    for (int i = 8; i >= 0; --i) {
+        p[i] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+}
+
+static inline int fxp_cat_set_freq_hz(const struct fxp_v2_ctx *k, uint8_t vfo, uint64_t hz)
+{
+    char cmd[13];
+    cmd[0] = 'F';
+    cmd[1] = (vfo & 1u) ? 'B' : 'A';
+    fxp_cat_put_dec9(cmd + 2, hz);
+    cmd[11] = ';';
+    cmd[12] = '\0';
+    return k->radio.cat_cmd(cmd, NULL, 0u, 0u);
+}
+
+static inline int fxp_cat_set_mode(const struct fxp_v2_ctx *k, uint8_t vfo, uint8_t mode)
+{
+    static const char tbl[12] = { '1', '2', '7', '3', '5', 'D', '4', 'B', '8', 'C', 'H', 'F' };
+    char cmd[6];
+    cmd[0] = 'M';
+    cmd[1] = 'D';
+    cmd[2] = (vfo & 1u) ? '1' : '0';
+    cmd[3] = (mode < 12u) ? tbl[mode] : '2';
+    cmd[4] = ';';
+    cmd[5] = '\0';
+    return k->radio.cat_cmd(cmd, NULL, 0u, 0u);
+}
+
+static inline int fxp_cat_set_filter_hz(const struct fxp_v2_ctx *k, uint16_t hz)
+{
+    uint32_t idx = (((uint32_t)hz + 75u) / 150u);
+    if (idx < 1u) idx = 1u;
+    if (idx > 23u) idx = 23u;
+    char cmd[8];
+    cmd[0] = 'S';
+    cmd[1] = 'H';
+    cmd[2] = '0';
+    cmd[3] = '0';
+    cmd[4] = (char)('0' + idx / 10u);
+    cmd[5] = (char)('0' + idx % 10u);
+    cmd[6] = ';';
+    cmd[7] = '\0';
+    return k->radio.cat_cmd(cmd, NULL, 0u, 0u);
+}
+
+static inline int fxp_cat_set_tx_power_dw(const struct fxp_v2_ctx *k, uint8_t spa_present, uint16_t deciwatts)
+{
+    uint32_t maxw = spa_present ? 100u : 10u;
+    uint32_t watts = (((uint32_t)deciwatts + 5u) / 10u);
+    if (watts < 1u) watts = 1u;
+    if (watts > maxw) watts = maxw;
+    char cmd[8];
+    cmd[0] = 'P';
+    cmd[1] = 'C';
+    cmd[2] = spa_present ? '2' : '1';
+    cmd[3] = (char)('0' + (watts / 100u) % 10u);
+    cmd[4] = (char)('0' + (watts / 10u) % 10u);
+    cmd[5] = (char)('0' + watts % 10u);
+    cmd[6] = ';';
+    cmd[7] = '\0';
+    return k->radio.cat_cmd(cmd, NULL, 0u, 0u);
+}
+
+static inline int fxp_cat_set_split_hz(const struct fxp_v2_ctx *k, int enabled, uint64_t tx_vfo_hz)
+{
+    if (enabled) {
+        int rc = fxp_cat_set_freq_hz(k, 1u, tx_vfo_hz);
+        if (rc != 0) return rc;
+        return k->radio.cat_cmd("FT1;", NULL, 0u, 0u);
+    }
+    return k->radio.cat_cmd("FT0;", NULL, 0u, 0u);
+}
+
+/* Queue ASCII CW text (<= 44 chars, already sanitized by the caller) into the
+ * hardware CW memory 1 and key it. wpm 0 keeps the radio's current speed. */
+static inline int fxp_cat_cw_send_text(const struct fxp_v2_ctx *k, const char *ascii, uint8_t wpm)
+{
+    if (!ascii || !ascii[0])
+        return -3;
+    if (wpm) {
+        uint32_t w = wpm;
+        if (w < 4u) w = 4u;
+        if (w > 60u) w = 60u;
+        char ks[7];
+        ks[0] = 'K';
+        ks[1] = 'S';
+        ks[2] = '0';
+        ks[3] = (char)('0' + w / 10u);
+        ks[4] = (char)('0' + w % 10u);
+        ks[5] = ';';
+        ks[6] = '\0';
+        int rc = k->radio.cat_cmd(ks, NULL, 0u, 0u);
+        if (rc != 0) return rc;
+    }
+    char km[52];
+    size_t n = 0u;
+    km[n++] = 'K';
+    km[n++] = 'M';
+    km[n++] = '1';
+    for (size_t i = 0u; ascii[i] && i < 44u; ++i)
+        km[n++] = ascii[i];
+    km[n++] = ';';
+    km[n] = '\0';
+    int rc = k->radio.cat_cmd(km, NULL, 0u, 0u);
+    if (rc != 0) return rc;
+    return k->radio.cat_cmd("KY01;", NULL, 0u, 0u);
+}
+
 struct fxp_plugin_entry {
-    uint32_t       abi_version; /* 0x0200 */
+    uint32_t       abi_version; /* 0x0201 */
     uint32_t       struct_size;
     fxp_v2_main_fn on_main;
 };

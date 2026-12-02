@@ -19,12 +19,13 @@
 #endif
 
 enum {
-    SIM_TX_CAP   = 5000000u,
-    SIM_RX_SLOTS = 16u,
-    SIM_IN_CAP   = 64u,
-    SIM_MAX_FLGS = 16u,
-    SIM_MAX_SEMS = 16u,
-    SIM_MAX_TSKS = 8u,
+    SIM_TX_CAP      = 5000000u,
+    SIM_RX_SLOTS    = 16u,
+    SIM_SCOPE_SLOTS = 8u,
+    SIM_IN_CAP      = 64u,
+    SIM_MAX_FLGS    = 16u,
+    SIM_MAX_SEMS    = 16u,
+    SIM_MAX_TSKS    = 8u,
 };
 
 struct sim_rx_slot {
@@ -50,7 +51,7 @@ struct sim_task {
 };
 
 struct sim_state {
-    uint8_t  main_vram[0x107000u]; /* DISPLAY after its minimum 64 KiB plugin slot */
+    uint8_t  main_vram[0xF7000u]; /* Real DISPLAY worst-case after max 128 KiB plugin slot (0x60120000..0x60217000) */
     uint8_t  extra_vram[272u * 1024u];
     uint8_t  fast_sram[208u * 1024u];
     struct fxp_mem_span spans[3];
@@ -99,6 +100,17 @@ struct sim_state {
     int16_t  tx_capture[SIM_TX_CAP];
 
     struct fxp_swr_status swr;
+    uint8_t  scope_span;
+    uint8_t  scope_mode;
+    uint8_t  scope_speed;
+    uint8_t  apf_on;
+    uint8_t  scope_enabled;
+    int      scope_flgid;
+    uint32_t scope_flgbit;
+    uint32_t scope_wr, scope_rd;
+    uint32_t scope_total_frames;
+    uint32_t scope_dropped_frames;
+    struct fxp_scope_frame scope_slots[SIM_SCOPE_SLOTS];
 
     struct sim_flg  flgs[SIM_MAX_FLGS];
     HANDLE          sems[SIM_MAX_SEMS];
@@ -499,24 +511,269 @@ static void sim_audio_info(struct fxp_audio_info *out)
 }
 
 static void sim_radio_get(struct fxp_radio_state *out) { if (out) *out = G.radio; }
-static int  sim_radio_freq(uint8_t vfo, uint64_t hz)
+static int  sim_radio_get_tx_meter(uint8_t *power_level, uint16_t *swr_x100)
 {
-    if (vfo == 0u) G.radio.vfo_a_hz = hz; else G.radio.vfo_b_hz = hz;
-    G.radio.tx_vfo_hz = G.radio.split_enabled ? G.radio.vfo_b_hz : G.radio.vfo_a_hz;
-    return 0;
+    if (!G.radio.is_tx)
+        return 0;
+    if (power_level) *power_level = 96u;
+    if (swr_x100) *swr_x100 = G.radio.swr_x100 ? G.radio.swr_x100 : 120u;
+    return 1;
 }
-static int  sim_radio_mode(uint8_t vfo, uint8_t m) { (void)vfo; G.radio.mode = m; return 0; }
-static int  sim_radio_filter(uint16_t hz) { G.radio.filter_hz = hz; return 0; }
-static int  sim_radio_pwr(uint16_t dw) { G.radio.tx_power_deciwatts = dw; return 0; }
-static int  sim_radio_split(int en, uint64_t hz) { G.radio.split_enabled = en ? 1u : 0u; G.radio.vfo_b_hz = hz; return 0; }
-static int  sim_cw_key(int down, uint8_t wpm) { G.radio.is_tx = down ? 1u : 0u; if (wpm) G.radio.cw_wpm = wpm; return 0; }
-static int  sim_cw_send(const char *s, uint8_t wpm) { (void)s; if (wpm) G.radio.cw_wpm = wpm; return 0; }
-static void sim_cw_abort(void) { G.radio.is_tx = 0u; }
-static int  sim_swr_open(uint8_t sp) { G.swr.hw_open = 1u; G.swr.span_idx = sp; return 0; }
-static int  sim_swr_start(uint8_t sp) { G.swr.span_idx = sp; G.swr.state = 1u; return 0; }
+
+static uint8_t sim_cat_char_to_mode(char ch)
+{
+    switch (ch) {
+    case '1': return FXP_MODE_LSB;
+    case '2': return FXP_MODE_USB;
+    case '7': return FXP_MODE_CW_L;
+    case '3': return FXP_MODE_CW_U;
+    case '5': return FXP_MODE_AM;
+    case 'D': return FXP_MODE_AM_N;
+    case '4': return FXP_MODE_FM;
+    case 'B': return FXP_MODE_FM_N;
+    case '8': return FXP_MODE_DATA_L;
+    case 'C': return FXP_MODE_DATA_U;
+    case 'H': return FXP_MODE_C4FM;
+    case 'F': return FXP_MODE_D_FM_N;
+    default:  return FXP_MODE_USB;
+    }
+}
+
+static char sim_mode_to_cat_char(uint8_t m)
+{
+    static const char tbl[12] = { '1', '2', '7', '3', '5', 'D', '4', 'B', '8', 'C', 'H', 'F' };
+    return (m < 12u) ? tbl[m] : '2';
+}
+
+static int sim_cat_reply(char *resp_out, size_t resp_cap, const char *reply)
+{
+    if (!resp_out)
+        return 0;
+    size_t n = strlen(reply);
+    if (n >= resp_cap)
+        n = resp_cap - 1u;
+    memcpy(resp_out, reply, n);
+    resp_out[n] = '\0';
+    return (int)n;
+}
+
+static int sim_radio_cat_cmd(const char *cmd, char *resp_out, size_t resp_cap, uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    if (!cmd || (resp_out && resp_cap == 0u))
+        return -3;
+    size_t len = strlen(cmd);
+    if (len < 3u || len > 55u || cmd[len - 1u] != ';')
+        return -3;
+    for (size_t i = 0u; i < len - 1u; ++i) {
+        if ((unsigned char)cmd[i] < 0x20u || (unsigned char)cmd[i] >= 0x7Fu || cmd[i] == ';')
+            return -3;
+    }
+    char c0 = (cmd[0] >= 'a' && cmd[0] <= 'z') ? (char)(cmd[0] - 0x20) : cmd[0];
+    char c1 = (cmd[1] >= 'a' && cmd[1] <= 'z') ? (char)(cmd[1] - 0x20) : cmd[1];
+    if (c0 == 'P' && c1 == 'B') {
+        if (resp_out) resp_out[0] = '\0';
+        return -1;
+    }
+    char buf[64];
+    if (c0 == 'F' && (c1 == 'A' || c1 == 'B')) {
+        if (len == 3u) {
+            uint64_t hz = (c1 == 'A') ? G.radio.vfo_a_hz : G.radio.vfo_b_hz;
+            snprintf(buf, sizeof(buf), "F%c%09llu;", c1, (unsigned long long)(hz % 1000000000ull));
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 12u) {
+            uint64_t hz = 0u;
+            for (int i = 0; i < 9; ++i) {
+                if (cmd[2 + i] < '0' || cmd[2 + i] > '9') return -1;
+                hz = hz * 10u + (uint64_t)(cmd[2 + i] - '0');
+            }
+            if (c1 == 'A') G.radio.vfo_a_hz = hz; else G.radio.vfo_b_hz = hz;
+            G.radio.tx_vfo_hz = G.radio.split_enabled ? G.radio.vfo_b_hz : G.radio.vfo_a_hz;
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'M' && c1 == 'D' && len >= 4u && (cmd[2] == '0' || cmd[2] == '1')) {
+        if (len == 4u) {
+            snprintf(buf, sizeof(buf), "MD%c%c;", cmd[2], sim_mode_to_cat_char(G.radio.mode));
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 5u) {
+            G.radio.mode = sim_cat_char_to_mode(cmd[3]);
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'S' && c1 == 'H' && len >= 4u && cmd[2] == '0' &&
+        (len == 4u || cmd[3] == '0')) {
+        static const uint16_t cw_bw_tbl[22] = {
+            500u, 50u, 100u, 150u, 200u, 250u, 300u, 350u, 400u, 450u, 500u,
+            600u, 800u, 1200u, 1400u, 1700u, 2000u, 2400u, 3000u, 3200u, 3500u, 4000u
+        };
+        int is_cw = (G.radio.mode == FXP_MODE_CW_L || G.radio.mode == FXP_MODE_CW_U);
+        if (len == 4u || len == 5u) {
+            uint32_t idx = 10u;
+            if (is_cw) {
+                uint32_t best = 10u, bd = 99999u;
+                for (uint32_t i = 1u; i <= 21u; ++i) {
+                    uint32_t d = (G.radio.filter_hz > cw_bw_tbl[i])
+                                 ? (G.radio.filter_hz - cw_bw_tbl[i])
+                                 : (cw_bw_tbl[i] - G.radio.filter_hz);
+                    if (d < bd) { bd = d; best = i; }
+                }
+                idx = best;
+            } else {
+                idx = (G.radio.filter_hz + 75u) / 150u;
+                if (idx < 1u) idx = 1u;
+                if (idx > 23u) idx = 23u;
+            }
+            snprintf(buf, sizeof(buf), "SH00%02u;", (unsigned)idx);
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 7u) {
+            uint32_t idx = (uint32_t)((cmd[4] - '0') * 10 + (cmd[5] - '0'));
+            if (is_cw && idx < 22u)
+                G.radio.filter_hz = cw_bw_tbl[idx];
+            else
+                G.radio.filter_hz = (uint16_t)(idx * 150u);
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'C' && c1 == 'O' && len >= 5u && cmd[2] == '0' && cmd[3] == '2') {
+        if (len == 5u) {
+            snprintf(buf, sizeof(buf), "CO02%04u;", (unsigned)(G.apf_on ? 1u : 0u));
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 9u) {
+            G.apf_on = (cmd[7] != '0') ? 1u : 0u;
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'P' && c1 == 'C') {
+        if (len == 3u) {
+            uint32_t w = (G.radio.tx_power_deciwatts + 5u) / 10u;
+            if (w < 1u) w = 1u;
+            snprintf(buf, sizeof(buf), "PC%c%03u;", G.radio.spa_present ? '2' : '1', (unsigned)w);
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 7u) {
+            uint32_t w = (uint32_t)((cmd[3] - '0') * 100 + (cmd[4] - '0') * 10 + (cmd[5] - '0'));
+            G.radio.tx_power_deciwatts = (uint16_t)(w * 10u);
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'F' && c1 == 'T') {
+        if (len == 3u) {
+            snprintf(buf, sizeof(buf), "FT%c;", G.radio.split_enabled ? '1' : '0');
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 4u && (cmd[2] == '0' || cmd[2] == '1')) {
+            G.radio.split_enabled = (cmd[2] == '1') ? 1u : 0u;
+            G.radio.tx_vfo_hz = G.radio.split_enabled ? G.radio.vfo_b_hz : G.radio.vfo_a_hz;
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'K' && c1 == 'S') {
+        if (len == 3u) {
+            snprintf(buf, sizeof(buf), "KS%03u;", (unsigned)(G.radio.cw_wpm ? G.radio.cw_wpm : 20u));
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 6u) {
+            uint32_t w = (uint32_t)((cmd[2] - '0') * 100 + (cmd[3] - '0') * 10 + (cmd[4] - '0'));
+            G.radio.cw_wpm = (uint8_t)w;
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'K' && c1 == 'M') {
+        return sim_cat_reply(resp_out, resp_cap, "");
+    }
+    if (c0 == 'K' && c1 == 'Y' && len >= 5u) {
+        G.radio.cw_tx_queued = (len == 5u && cmd[2] == '0' && cmd[3] == '0') ? 0u : 1u;
+        return sim_cat_reply(resp_out, resp_cap, "");
+    }
+    if (c0 == 'T' && c1 == 'X') {
+        if (len == 3u) {
+            snprintf(buf, sizeof(buf), "TX%c;", G.radio.is_tx ? '1' : '0');
+            return sim_cat_reply(resp_out, resp_cap, buf);
+        }
+        if (len == 4u) {
+            G.radio.is_tx = (cmd[2] != '0') ? 1u : 0u;
+            return sim_cat_reply(resp_out, resp_cap, "");
+        }
+        return -1;
+    }
+    if (c0 == 'S' && c1 == 'S' && len >= 5u && cmd[2] == '0' && (cmd[3] == '5' || cmd[3] == '6')) {
+        if (cmd[3] == '5') {
+            if (len == 5u) {
+                snprintf(buf, sizeof(buf), "SS05%u0000;", (unsigned)G.scope_span);
+                return sim_cat_reply(resp_out, resp_cap, buf);
+            }
+            if (len == 10u && cmd[4] >= '0' && cmd[4] <= '9') {
+                G.scope_span = (uint8_t)(cmd[4] - '0');
+                return sim_cat_reply(resp_out, resp_cap, "");
+            }
+        } else {
+            if (len == 5u) {
+                snprintf(buf, sizeof(buf), "SS06%u0000;", (unsigned)G.scope_mode);
+                return sim_cat_reply(resp_out, resp_cap, buf);
+            }
+            if (len == 10u && cmd[4] >= '0' && cmd[4] <= '9') {
+                G.scope_mode = (uint8_t)(cmd[4] - '0');
+                return sim_cat_reply(resp_out, resp_cap, "");
+            }
+        }
+        return -1;
+    }
+    return sim_cat_reply(resp_out, resp_cap, "");
+}
+
+static void sim_cw_abort(void) { G.radio.is_tx = 0u; G.radio.cw_tx_queued = 0u; }
+static int  sim_swr_start(uint8_t sp) { G.swr.hw_open = 1u; G.swr.span_idx = sp; G.swr.state = 1u; return 0; }
 static int  sim_swr_stop(void) { G.swr.state = 0u; return 0; }
 static int  sim_swr_close(void) { G.swr.hw_open = 0u; G.swr.state = 0u; return 0; }
 static int  sim_swr_poll(struct fxp_swr_status *out) { if (out) *out = G.swr; return 0; }
+
+static void sim_scope_rx_enable(int enabled, int notify_flgid, uint32_t notify_bit)
+{
+    EnterCriticalSection(&G.io_cs);
+    G.scope_flgid = notify_flgid;
+    G.scope_flgbit = notify_bit ? notify_bit : 1u;
+    if (!enabled) {
+        G.scope_enabled = 0u;
+    } else {
+        G.scope_rd = G.scope_wr;
+        G.scope_enabled = 1u;
+    }
+    LeaveCriticalSection(&G.io_cs);
+}
+
+static int sim_scope_rx_read(struct fxp_scope_frame *out)
+{
+    if (!out) return 0;
+    int got = 0;
+    EnterCriticalSection(&G.io_cs);
+    if (G.scope_rd != G.scope_wr) {
+        *out = G.scope_slots[G.scope_rd % SIM_SCOPE_SLOTS];
+        G.scope_rd++;
+        got = 1;
+    }
+    LeaveCriticalSection(&G.io_cs);
+    return got;
+}
+
+static void sim_scope_get_info(uint32_t *out_total, uint32_t *out_dropped)
+{
+    EnterCriticalSection(&G.io_cs);
+    if (out_total) *out_total = G.scope_total_frames;
+    if (out_dropped) *out_dropped = G.scope_dropped_frames;
+    LeaveCriticalSection(&G.io_cs);
+}
 
 static void *sim_fopen(const char *p, const char *m)
 {
@@ -595,7 +852,10 @@ FXP_EXPORT void sim_init(const char *sd_root)
     G.radio.mode = FXP_MODE_DATA_U;
     G.radio.filter_hz = 2400u;
     G.radio.af_vol = 40u;
+    G.radio.tx_power_deciwatts = 100u;
     G.radio.swr_x100 = 110u;
+    G.scope_span = 5u;
+    G.scope_mode = 0u;
     snprintf(G.radio.my_call, sizeof(G.radio.my_call), "BG5XYZ");
 
     G.spans[0] = (struct fxp_mem_span){ G.main_vram, sizeof(G.main_vram), FXP_MEM_MAIN_VRAM };
@@ -653,15 +913,9 @@ FXP_EXPORT void sim_init(const char *sd_root)
     c->audio.get_stream_info = sim_audio_info;
 
     c->radio.get_state = sim_radio_get;
-    c->radio.set_freq_hz = sim_radio_freq;
-    c->radio.set_mode = sim_radio_mode;
-    c->radio.set_filter_hz = sim_radio_filter;
-    c->radio.set_tx_power_dw = sim_radio_pwr;
-    c->radio.set_split_hz = sim_radio_split;
-    c->radio.cw_key = sim_cw_key;
-    c->radio.cw_send_text = sim_cw_send;
+    c->radio.get_tx_meter = sim_radio_get_tx_meter;
+    c->radio.cat_cmd = sim_radio_cat_cmd;
     c->radio.cw_abort = sim_cw_abort;
-    c->radio.swr_open = sim_swr_open;
     c->radio.swr_start = sim_swr_start;
     c->radio.swr_stop = sim_swr_stop;
     c->radio.swr_close = sim_swr_close;
@@ -678,6 +932,10 @@ FXP_EXPORT void sim_init(const char *sd_root)
     c->fs.opendir = sim_opendir;
     c->fs.readdir = sim_readdir;
     c->fs.closedir = sim_closedir;
+
+    c->scope.rx_enable = sim_scope_rx_enable;
+    c->scope.rx_read = sim_scope_rx_read;
+    c->scope.get_info = sim_scope_get_info;
 }
 
 static DWORD WINAPI sim_plugin_runner(LPVOID param)
@@ -791,6 +1049,37 @@ FXP_EXPORT uint32_t sim_tx_end_count(void) { return G.tx_end_count; }
 FXP_EXPORT uint32_t sim_tx_abort_count(void) { return G.tx_abort_count; }
 FXP_EXPORT void sim_set_paced_tx(uint32_t key_delay_ms) { G.tx_key_delay_ms = key_delay_ms; }
 FXP_EXPORT void sim_set_radio_mode(uint8_t mode) { G.radio.mode = mode; }
+FXP_EXPORT void sim_set_vfo_a_hz(uint64_t hz) { G.radio.vfo_a_hz = hz; if (!G.radio.split_enabled) G.radio.tx_vfo_hz = hz; }
+FXP_EXPORT void sim_set_filter_hz(uint16_t hz) { G.radio.filter_hz = hz; }
+FXP_EXPORT uint16_t sim_filter_hz(void) { return G.radio.filter_hz; }
+FXP_EXPORT uint8_t  sim_apf_on(void) { return G.apf_on; }
+FXP_EXPORT uint8_t  sim_scope_span(void) { return G.scope_span; }
+FXP_EXPORT uint8_t  sim_scope_mode(void) { return G.scope_mode; }
+FXP_EXPORT void     sim_set_scope_state(uint8_t span, uint8_t mode) { G.scope_span = span; G.scope_mode = mode; }
+
+FXP_EXPORT void sim_push_scope(const uint8_t *bins800, const uint8_t *hdr25)
+{
+    if (!bins800) return;
+    EnterCriticalSection(&G.io_cs);
+    uint32_t seq = ++G.scope_total_frames;
+    if (G.scope_enabled) {
+        if (G.scope_wr - G.scope_rd < SIM_SCOPE_SLOTS) {
+            struct fxp_scope_frame *s = &G.scope_slots[G.scope_wr % SIM_SCOPE_SLOTS];
+            s->seq = seq;
+            s->capture_us = G.sim_ms * 1000u;
+            if (hdr25) memcpy(s->hdr, hdr25, FXP_SCOPE_HDR_BYTES);
+            else memset(s->hdr, 0, FXP_SCOPE_HDR_BYTES);
+            memcpy(s->bins, bins800, FXP_SCOPE_BINS);
+            s->reserved[0] = s->reserved[1] = s->reserved[2] = 0u;
+            G.scope_wr++;
+        } else {
+            G.scope_dropped_frames++;
+        }
+    }
+    LeaveCriticalSection(&G.io_cs);
+    if (G.scope_enabled && G.scope_flgid > 0)
+        sim_flg_set(G.scope_flgid, G.scope_flgbit);
+}
 FXP_EXPORT uint32_t sim_rx_pending(void)
 {
     EnterCriticalSection(&G.io_cs);

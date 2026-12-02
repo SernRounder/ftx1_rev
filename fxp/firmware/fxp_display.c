@@ -1,4 +1,4 @@
-/* DISPLAY V01-10 (RZ/A1H) FXP V2.0 Trusted Single-Plugin Exokernel
+/* DISPLAY V01-10 (RZ/A1H) FXP V2.1-dev Trusted Single-Plugin Exokernel
  * Compiled STRICTLY with -mthumb -mfloat-abi=soft (ZERO VFP/NEON insns in ISR/Plane 0). */
 
 #include <stddef.h>
@@ -24,7 +24,11 @@ enum {
 
     FXP_L2_PT_BASE         = 0x607B8000u, /* 3 * 1 KiB = 3072 B, 1 KiB aligned */
     FXP_SRAM_EXT_BASE      = 0x607B8C00u,
-    FXP_SRAM_EXT_SIZE      = 0x00006400u, /* 25 KiB */
+    FXP_SRAM_EXT_SIZE      = 0x00005C00u, /* 23 KiB */
+    FXP_VFP_STATE_BASE     = 0x607BE800u, /* 2 KiB per-task VFP/NEON context table */
+    FXP_VFP_STATE_SIZE     = 0x00000800u,
+    FXP_VFP_MAGIC          = 0x56465032u, /* "VFP2" */
+    FXP_VFP_MAX_SLOTS      = 6u,
     FXP_SRAM_STATE_BASE    = 0x607BF000u,
     FXP_SRAM_STATE_SIZE    = 0x00000FF0u, /* 0x607BFFF0..0x607BFFFC left for VM guards */
 
@@ -39,6 +43,7 @@ enum {
     FXP_TX_SLOTS           = 8u,
     FXP_TX_FRAME_BYTES     = 0x2260u,
     FXP_TX_SAMPLES         = 800u,
+    FXP_SCOPE_SLOTS        = 4u,
     FXP_IN_QUEUE_CAP       = 32u,
 
     FXP_LINK_P0_CAP        = 8u,
@@ -67,6 +72,29 @@ enum {
     FXP_L2_SO_DATA         = 0x00000433u,
 
     STOCK_UI_ADDR          = 0x60935BB4u,
+    STOCK_UI_LOOP_STATE    = 0x607C07B4u,
+    STOCK_UI_LAYOUT        = 0x60939947u,
+    STOCK_SHUTDOWN_COMMAND = 0x13u,
+    STOCK_SHUTDOWN_PENDING = 0x14u,
+    STOCK_STATUS_METER_PAGE = 3u,
+    STOCK_STATUS_LEDS       = 0x1Fu,
+    STOCK_TX_LED_A          = 0x02u,
+    STOCK_TX_LED_B          = 0x20u,
+    STOCK_STATUS_PO        = 0x9Cu,
+    STOCK_STATUS_SWR       = 0xA1u,
+    STOCK_VFO_MODE         = 0xA3u,
+    STOCK_VFO_FOCUS        = 0xA4u,
+    STOCK_VFO_METER        = 0xCEu,
+    STOCK_VFO_METER_LEVEL  = 0xCFu,
+    STOCK_METER_PO         = 0u,
+    STOCK_METER_SWR        = 5u,
+    STOCK_VFO_CW_PITCH     = 0xDDu,
+    STOCK_VFO_STRIDE       = 0x4Cu,
+    STOCK_TX_SEEN          = 1u,
+    STOCK_TX_ACTIVE        = 2u,
+    TX_METER_VALID         = 1u << 8,
+    TX_METER_NATIVE        = 1u << 9,
+    TX_METER_HOLD_MS       = 1100u,
     STOCK_SILENCE_ADDR     = 0x6095C500u,
     STOCK_DMA3_STATUS      = 0xE82000E4u,
     STOCK_DMA3_BUSY        = 1u << 2,
@@ -128,6 +156,11 @@ struct fxp_sram_ext {
     struct fxp_mem_span spans[3];
     size_t span_count;
     int16_t tmp_pcm[1024];
+    int16_t rx_hb_hist[22];
+    int16_t tx_hb_hist[12];
+    uint8_t rx_hb_phase;
+    uint8_t hb_pad[3];
+    int16_t rx_hb_work[22 + FXP_RX_MAX_SAMPLES];
 };
 
 struct fxp_display_state {
@@ -145,6 +178,7 @@ struct fxp_display_state {
     uint8_t  swr_owned;
     uint8_t  swr_span;
     uint8_t  touch_down;
+    uint8_t  touch_suppress_until_up;
     uint8_t  swr_closing;
     uint8_t  exit_retries;
     uint8_t  tx_fault;
@@ -201,7 +235,7 @@ struct fxp_display_state {
     uint16_t swr_x100;
     uint8_t  mode_a_raw;
     uint8_t  mode_b_raw;
-    uint8_t  active_vfo;
+    uint8_t  vfo_focus;
     uint8_t  s_meter_raw;
     uint8_t  sql_level;
     uint8_t  af_vol;
@@ -247,22 +281,81 @@ struct fxp_display_state {
     uint32_t l5_last_flip_ms;
     uint8_t  l5_back_idx;
     uint8_t  link_pumping;
-    uint8_t  pad_end[2];
+    uint8_t  ui_tid;
+    uint8_t  pad_end;
+    uint8_t  stock_tx;
+    uint32_t tx_meter_sample_ms[2];
+    uint16_t tx_meter_sample[2];
+
+    /* Unified DISPLAY <-> MAIN ASCII CAT RPC state */
+    int      cat_semid;
+    int      cat_flgid;
+    uint32_t cat_cw_seq_mask;
+    uint8_t  cat_next_seq;
+    volatile uint8_t cat_wait_active;
+    uint8_t  cat_wait_seq;
+    volatile uint8_t cat_resp_done;
+    uint8_t  cat_resp_err;
+    uint8_t  cat_resp_len;
+    uint8_t  cat_pad[2];
+    char     cat_resp_buf[FXP_CAT_MAX_RESP + 4u];
+
+    /* RSPI2 SDR 800-bin RF spectrum capture ring state */
+    uint8_t  scope_enabled;
+    uint8_t  scope_pad[3];
+    uint32_t scope_wr;
+    uint32_t scope_rd;
+    uint32_t scope_total_frames;
+    uint32_t scope_dropped_frames;
+    int      scope_notify_flgid;
+    uint32_t scope_notify_bit;
+};
+
+struct fxp_vfp_slot {
+    uint32_t fpscr;
+    uint32_t pad;
+    uint64_t d[32];
+    uint64_t align_pad; /* 272 B = 0x110 */
+};
+
+struct fxp_vfp_state {
+    uint32_t magic;                  /* +0x000: "VFP2" */
+    uint32_t active_cnt;             /* +0x004 */
+    uint32_t owner_tid;              /* +0x008 */
+    uint32_t saved_cpacr;            /* +0x00C */
+    uint32_t saved_fpexc;            /* +0x010 */
+    uint8_t  slot_used[FXP_VFP_MAX_SLOTS]; /* +0x014 */
+    uint8_t  pad[6];                 /* +0x01A */
+    uint8_t  tid_to_slot[256];       /* +0x020: 0xFF = non-VFP */
+    struct fxp_vfp_slot slots[FXP_VFP_MAX_SLOTS]; /* +0x120 */
 };
 
 struct fxp_audio_dma_arena {
     struct fxp_rx_slot rx_slots[FXP_RX_SLOTS];
     struct fxp_tx_frame tx_frames[FXP_TX_SLOTS];
     int16_t tx_accum[FXP_TX_SAMPLES * 2u];
+    struct fxp_scope_frame scope_slots[FXP_SCOPE_SLOTS];
 };
 
 static uint32_t (*const L2_PT)[256] = (uint32_t (*)[256])FXP_L2_PT_BASE;
 static struct fxp_sram_ext *const EXT = (struct fxp_sram_ext *)FXP_SRAM_EXT_BASE;
+static struct fxp_vfp_state *const VFP = (struct fxp_vfp_state *)FXP_VFP_STATE_BASE;
 static struct fxp_display_state *const DS = (struct fxp_display_state *)FXP_SRAM_STATE_BASE;
 static struct fxp_audio_dma_arena *const AD = (struct fxp_audio_dma_arena *)FXP_INPLACE_AD_BASE;
 
 _Static_assert(sizeof(struct fxp_sram_ext) <= FXP_SRAM_EXT_SIZE,
-               "FXP SRAM EXT exceeds 25 KiB budget");
+               "FXP SRAM EXT exceeds 23 KiB budget");
+_Static_assert(sizeof(struct fxp_vfp_slot) == 0x110u,
+               "fxp_vfp_slot stride must be 0x110 for asm shift-add");
+_Static_assert(sizeof(struct fxp_vfp_state) <= FXP_VFP_STATE_SIZE,
+               "FXP VFP state exceeds 2 KiB budget");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, active_cnt) == 0x004u, "vfp active_cnt");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, owner_tid) == 0x008u, "vfp owner_tid");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, saved_cpacr) == 0x00Cu, "vfp saved_cpacr");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, saved_fpexc) == 0x010u, "vfp saved_fpexc");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, slot_used) == 0x014u, "vfp slot_used");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, tid_to_slot) == 0x020u, "vfp tid_to_slot");
+_Static_assert(__builtin_offsetof(struct fxp_vfp_state, slots) == 0x120u, "vfp slots");
 _Static_assert(sizeof(struct fxp_display_state) <= FXP_SRAM_STATE_SIZE,
                "FXP SRAM state exceeds reserved 0x607BF000 region");
 _Static_assert(sizeof(struct fxp_audio_dma_arena) <= FXP_INPLACE_AD_BYTES,
@@ -315,6 +408,7 @@ typedef void (*cache_op_fn)(const void *, size_t);
 typedef void (*proto_send_fn)(const void *, uint32_t);
 typedef void (*rtc_fn)(uint8_t *);
 typedef uint32_t (*stock_audio_fn)(const volatile uint16_t *);
+typedef void (*stock_scope_fn)(const volatile uint8_t *);
 typedef int (*fat_close_fn)(void *);
 typedef int (*fat_errno_fn)(void);
 typedef void *(*fat_open_fn)(const char *, const char *);
@@ -565,10 +659,15 @@ static int tx_link_packet_allowed(const uint8_t pkt[FXP_LINK_BYTES])
 
 static void fxp_link_pump(void)
 {
+    /* Only pump stock proto_send from the UI task (when known) so plugin worker
+     * tasks never race stock non-reentrant UART TX state. */
+    if (DS->ui_tid != 0u && REG8(0x608bfe10u) != DS->ui_tid)
+        return;
     if (__atomic_exchange_n(&DS->link_pumping, 1u, __ATOMIC_ACQUIRE))
         return;
     for (;;) {
-        if (REG8(0x607c02bdu) != 0u || REG8(0x608ae2a1u) != 0u)
+        if (REG8(0x607c02bdu) != 0u || REG8(0x608ae2a1u) != 0u ||
+            REG8(0x607c02beu) != 0u || REG32(0x607c02d4u) != 0u)
             break;
         uint8_t pkt[FXP_LINK_BYTES];
         int found = 0;
@@ -597,30 +696,67 @@ static void fxp_link_pump(void)
     STORE(&DS->link_pumping, 0u);
 }
 
+static uint8_t ascii_upper(uint8_t c)
+{
+    return (c >= 'a' && c <= 'z') ? (uint8_t)(c - 0x20u) : c;
+}
+
+static int cat_is_cw_tx_cmd(uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3)
+{
+    c0 = ascii_upper(c0);
+    c1 = ascii_upper(c1);
+    if (c0 == 'K' && c1 == 'M')
+        return 1;
+    if (c0 == 'K' && c1 == 'Y')
+        return !(c2 == '0' && c3 == '0');
+    if (c0 == 'T' && c1 == 'X')
+        return c2 != '0';
+    return 0;
+}
+
 /* Called with interrupts disabled. Retain the FIFO order of unrelated commands. */
 static void drop_cancelled_link_packets(int cw_abort, const uint8_t pkt[FXP_LINK_BYTES])
 {
+    uint32_t drop_mask = cw_abort ? DS->cat_cw_seq_mask : 0u;
     uint32_t wr = EXT->link_p1_rd;
     for (uint32_t rd = wr; rd != EXT->link_p1_wr; ++rd) {
         const uint8_t *queued = EXT->link_p1[rd % FXP_LINK_P1_CAP];
         const uint8_t op = queued[1];
-        if (cw_abort ? ((op == FXP_OP_CW_CTRL &&
-                        (queued[3] == FXP_CW_SUB_TEXT_CHUNK || queued[3] == FXP_CW_SUB_TEXT_FLUSH)) ||
-                       (op == FXP_OP_CW_KEY && queued[5] == '1'))
-                     : ((op == FXP_OP_TX_START || op == FXP_OP_TX_RENEW) && queued[4] == pkt[4]))
+        int drop = 0;
+        if (cw_abort) {
+            if (op == FXP_OP_CAT_REQ) {
+                const uint8_t fl = queued[3];
+                const uint8_t seq = (uint8_t)(fl & FXP_CAT_SEQ_MASK);
+                if (fl & FXP_CAT_FLAG_FIRST) {
+                    if (cat_is_cw_tx_cmd(queued[4], queued[5], queued[6], queued[7]))
+                        drop_mask |= (1u << seq);
+                    else
+                        drop_mask &= ~(1u << seq);
+                }
+                if ((drop_mask & (1u << seq)) != 0u)
+                    drop = 1;
+            }
+        } else {
+            if ((op == FXP_OP_TX_START || op == FXP_OP_TX_RENEW) && queued[4] == pkt[4])
+                drop = 1;
+        }
+        if (drop)
             continue;
         if (rd != wr)
             mem_copy_fast(EXT->link_p1[wr % FXP_LINK_P1_CAP], queued, FXP_LINK_BYTES);
         ++wr;
     }
     EXT->link_p1_wr = wr;
+    if (cw_abort)
+        DS->cat_cw_seq_mask = 0u;
 }
 
 static void send_fxp_link_pkt_raw(const uint8_t pkt[FXP_LINK_BYTES])
 {
     const uint8_t op = pkt[1];
     const uint8_t arg3 = pkt[3];
-    const int cw_abort = op == FXP_OP_CW_CTRL && arg3 == FXP_CW_SUB_ABORT;
+    const int cw_abort = (op == FXP_OP_CAT_REQ) &&
+                         ((arg3 & FXP_CAT_SEQ_MASK) == FXP_CAT_SEQ_ABORT);
     const int tx_stop = op == FXP_OP_TX_STOP;
     const int is_p0 = cw_abort || tx_stop || (op == FXP_OP_MODE_CTRL && arg3 == 0u);
     const int is_p2 = (op == FXP_OP_BEEP);
@@ -670,17 +806,6 @@ static void send_fxp_link_pkt(uint8_t op, uint8_t b3, uint32_t w4_7, uint8_t b8)
     send_fxp_link_pkt_raw(pkt);
 }
 
-static void send_fxp_cat6(uint8_t op, const char *p6)
-{
-    uint8_t pkt[FXP_LINK_BYTES];
-    pkt[0] = FXP_LINK_COMMAND;
-    pkt[1] = op;
-    pkt[2] = FXP_LINK_MAGIC_B2;
-    for (int i = 0; i < 6; ++i)
-        pkt[3 + i] = p6[i] ? (uint8_t)p6[i] : 0u;
-    send_fxp_link_pkt_raw(pkt);
-}
-
 /* ---- Radio & SWR Control ----------------------------------------------- */
 
 static uint8_t stock_mode_to_fxp(uint8_t raw)
@@ -690,13 +815,7 @@ static uint8_t stock_mode_to_fxp(uint8_t raw)
         FXP_MODE_AM, FXP_MODE_AM_N, FXP_MODE_FM, FXP_MODE_FM_N,
         FXP_MODE_DATA_L, FXP_MODE_DATA_U, FXP_MODE_C4FM, FXP_MODE_D_FM_N
     };
-    return ((raw & 0x0Fu) < 12u) ? tbl[raw & 0x0Fu] : FXP_MODE_USB;
-}
-
-static uint8_t fxp_mode_to_cat_char(uint8_t m)
-{
-    static const uint8_t tbl[12] = { '1','2','7','3','5','D','4','B','8','C','H','F' };
-    return (m < 12u) ? tbl[m] : '2';
+    return raw < 12u ? tbl[raw] : FXP_MODE_USB;
 }
 
 static void radio_get_state(struct fxp_radio_state *out)
@@ -708,19 +827,23 @@ static void radio_get_state(struct fxp_radio_state *out)
     out->vfo_b_hz = DS->vfo_b_hz ? DS->vfo_b_hz : 7074000ull;
     out->tx_vfo_hz = DS->tx_freq_hz ? DS->tx_freq_hz : (DS->split_enabled ? out->vfo_b_hz : out->vfo_a_hz);
     out->filter_hz = DS->filter_hz ? DS->filter_hz : 2400u;
-    {
-        const uint8_t raw_pitch = ((const volatile uint8_t *)STOCK_UI_ADDR)[(DS->active_vfo ? 0x4Cu : 0u) + 0xDDu];
-        out->cw_pitch_hz = (raw_pitch <= 75u) ? (uint16_t)(300u + 10u * raw_pitch) : 700u;
-    }
+    const unsigned vfo = STOCK_PTR(0x25838u, unsigned (*)(unsigned, unsigned))(
+        REG8(STOCK_UI_LAYOUT), DS->vfo_focus);
+    const uint8_t raw_pitch = REG8(STOCK_UI_ADDR + vfo * STOCK_VFO_STRIDE + STOCK_VFO_CW_PITCH);
+    out->cw_pitch_hz = (raw_pitch <= 75u) ? (uint16_t)(300u + 10u * raw_pitch) : 700u;
     out->tx_power_deciwatts = DS->tx_power_tenths;
     out->swr_x100 = DS->swr_x100 ? DS->swr_x100 : 110u;
     out->s_dbm = (int16_t)(-127 + (int)(DS->s_meter_raw / 2u));
-    out->active_vfo = DS->active_vfo;
-    out->mode = stock_mode_to_fxp(DS->mode_a_raw);
+    out->active_vfo = (uint8_t)vfo;
+    out->mode = stock_mode_to_fxp(vfo ? DS->mode_b_raw : DS->mode_a_raw);
     out->s_meter_raw = DS->s_meter_raw;
     out->af_vol = DS->af_vol;
     out->sql_level = DS->sql_level;
-    out->is_tx = (DS->tx_phase == FXP_LINK_KEYED || REG8(0x60936522u) != 0u) ? 1u : 0u;
+    const uint8_t tx = LOAD(&DS->stock_tx);
+    const int stock_tx = (tx & STOCK_TX_SEEN) ? (tx & STOCK_TX_ACTIVE) != 0u
+                                             : (REG8(STOCK_UI_ADDR + STOCK_STATUS_LEDS) &
+                                                (STOCK_TX_LED_A | STOCK_TX_LED_B)) != 0u;
+    out->is_tx = stock_tx || DS->tx_phase == FXP_LINK_KEYED;
     out->alc_percent = DS->alc_percent;
     out->vdd_deci_volts = DS->vdd_deci_volts ? DS->vdd_deci_volts : 120u;
     out->tx_inhibited = DS->swr_open ? 1u : 0u;
@@ -732,114 +855,265 @@ static void radio_get_state(struct fxp_radio_state *out)
     cstr_copy(out->my_grid, "PM01", sizeof(out->my_grid));
 }
 
-static int radio_set_freq_hz(uint8_t vfo, uint64_t hz)
+static uint16_t swr_level_to_x100(unsigned level)
 {
-    const uint32_t f32 = (uint32_t)(hz % 1000000000ull);
-    if ((vfo & 1u) == 0u)
-        DS->vfo_a_hz = f32;
-    else
-        DS->vfo_b_hz = f32;
-    send_fxp_link_pkt(FXP_OP_SET_FREQ, vfo & 1u, f32, DS->link_token & FXP_LINK_TOKEN_MASK);
-    return 0;
-}
-
-static int radio_set_mode(uint8_t vfo, uint8_t mode)
-{
-    if ((vfo & 1u) == 0u)
-        DS->mode_a_raw = mode;
-    else
-        DS->mode_b_raw = mode;
-    char cmd[6] = { 'M', 'D', (vfo & 1u) ? '1' : '0', (char)fxp_mode_to_cat_char(mode), ';', '\0' };
-    send_fxp_cat6(FXP_OP_SET_MODE, cmd);
-    return 0;
-}
-
-static int radio_set_filter_hz(uint16_t hz)
-{
-    DS->filter_hz = hz;
-    uint32_t idx = ((uint32_t)hz + 75u) / 150u;
-    if (idx < 1u) idx = 1u;
-    if (idx > 23u) idx = 23u;
-    char cmd[6] = { 'S', 'H', '0', '0', (char)('0' + (idx / 10u)), (char)('0' + (idx % 10u)) };
-    send_fxp_cat6(FXP_OP_SET_FILTER, cmd);
-    return 0;
-}
-
-static int radio_set_tx_power_dw(uint16_t deciwatts)
-{
-    uint32_t maxw = DS->spa_present ? 100u : 10u;
-    uint32_t watts = ((uint32_t)deciwatts + 5u) / 10u;
-    if (watts < 1u) watts = 1u;
-    if (watts > maxw) watts = maxw;
-    DS->tx_power_tenths = (uint16_t)(watts * 10u);
-    char cmd[6] = {
-        'P', 'C', DS->spa_present ? '2' : '1',
-        (char)('0' + (watts / 100u) % 10u),
-        (char)('0' + (watts / 10u) % 10u),
-        (char)('0' + (watts % 10u))
-    };
-    send_fxp_cat6(FXP_OP_SET_TX_POWER, cmd);
-    return 0;
-}
-
-static int radio_set_split_hz(int enabled, uint64_t tx_vfo_hz)
-{
-    if (enabled) {
-        uint32_t f32 = (uint32_t)(tx_vfo_hz % 1000000000ull);
-        DS->vfo_b_hz = f32;
-        DS->tx_freq_hz = f32;
-        DS->split_enabled = 1u;
-        send_fxp_link_pkt(FXP_OP_SET_FREQ, 1u, f32, 0u);
-        send_fxp_cat6(FXP_OP_SET_SPLIT, "FT1;\0");
-    } else {
-        DS->split_enabled = 0u;
-        DS->tx_freq_hz = DS->vfo_a_hz;
-        send_fxp_cat6(FXP_OP_SET_SPLIT, "FT0;\0");
+    /* Invert the stock MAIN SWR meter curve at its reported breakpoints. */
+    static const uint8_t levels[] = { 0, 14, 28, 40, 50, 56, 71, 85, 104, 123, 141, 158, 243 };
+    static const uint16_t ratios[] = { 100, 110, 120, 130, 140, 150, 175, 200, 250, 300, 400, 500, 999 };
+    for (unsigned i = 1u; i < sizeof(levels); ++i) {
+        if (level <= levels[i]) {
+            const unsigned span = levels[i] - levels[i - 1u];
+            return (uint16_t)(ratios[i - 1u] +
+                ((level - levels[i - 1u]) * (ratios[i] - ratios[i - 1u]) + span / 2u) / span);
+        }
     }
-    return 0;
+    return 999u;
 }
 
-static void send_cw_wpm(uint8_t wpm)
+static int radio_get_tx_meter(uint8_t *power_level, uint16_t *swr_x100)
 {
-    if (wpm < 4u) wpm = 4u;
-    if (wpm > 60u) wpm = 60u;
-    DS->cw_wpm = wpm;
-    char cmd[6] = { 'K', 'S', '0', (char)('0' + (wpm / 10u)), (char)('0' + (wpm % 10u)), ';' };
-    send_fxp_cat6(FXP_OP_CW_WPM, cmd);
+    const uint16_t po = LOAD(&DS->tx_meter_sample[0]);
+    const uint16_t swr = LOAD(&DS->tx_meter_sample[1]);
+    const uint32_t now = time_now_ms();
+    const int have_po = (po & TX_METER_VALID) && now - LOAD(&DS->tx_meter_sample_ms[0]) <= TX_METER_HOLD_MS;
+    const int have_swr = (swr & TX_METER_VALID) && now - LOAD(&DS->tx_meter_sample_ms[1]) <= TX_METER_HOLD_MS;
+    if (!have_po && !have_swr)
+        return 0;
+    *power_level = have_po ? (uint8_t)po : 0u;
+    *swr_x100 = have_swr ? swr_level_to_x100((uint8_t)swr) : 0u;
+    return 1;
 }
 
-static int radio_cw_key(int down, uint8_t wpm)
+static void clear_tx_meter_samples(void)
 {
-    if (wpm)
-        send_cw_wpm(wpm);
-    DS->cw_tx_queued = down ? 1u : 0u;
-    send_fxp_cat6(FXP_OP_CW_KEY, down ? "TX1;\0" : "TX0;\0");
-    return 0;
+    STORE(&DS->tx_meter_sample[0], 0u);
+    STORE(&DS->tx_meter_sample[1], 0u);
 }
 
-static int radio_cw_send_text(const char *ascii, uint8_t wpm)
+static int rtos_sem_create(int init_cnt, int max_cnt);
+static int rtos_sem_wait(int semid, uint32_t timeout_ms);
+static int rtos_sem_signal(int semid);
+static int rtos_flg_clear(int flgid, uint32_t mask);
+static int rtos_flg_wait(int flgid, uint32_t pattern, uint32_t mode,
+                         uint32_t *out_ptn, uint32_t timeout_ms);
+
+static int parse_dec_u32(const char *s, size_t n, uint32_t *out)
 {
-    if (!ascii || !ascii[0])
+    uint32_t v = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+        v = v * 10u + (uint32_t)(s[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+static void cat_update_local_cache(const char *cmd, size_t len)
+{
+    const uint8_t c0 = ascii_upper((uint8_t)cmd[0]);
+    const uint8_t c1 = ascii_upper((uint8_t)cmd[1]);
+    uint32_t val = 0u;
+    if (c0 == 'F' && (c1 == 'A' || c1 == 'B') && len == 12u && parse_dec_u32(cmd + 2, 9u, &val)) {
+        if (c1 == 'A') {
+            DS->vfo_a_hz = val;
+            if (!DS->split_enabled)
+                DS->tx_freq_hz = val;
+        } else {
+            DS->vfo_b_hz = val;
+            if (DS->split_enabled)
+                DS->tx_freq_hz = val;
+        }
+    } else if (c0 == 'F' && c1 == 'T' && len == 4u && (cmd[2] == '0' || cmd[2] == '1')) {
+        DS->split_enabled = (cmd[2] == '1') ? 1u : 0u;
+        DS->tx_freq_hz = DS->split_enabled ? DS->vfo_b_hz : DS->vfo_a_hz;
+    } else if (c0 == 'K' && c1 == 'S' && len == 6u && parse_dec_u32(cmd + 2, 3u, &val)) {
+        if (val >= 4u && val <= 60u)
+            DS->cw_wpm = (uint8_t)val;
+    } else if (c0 == 'K' && c1 == 'Y' && len >= 5u) {
+        if (len == 5u && cmd[2] == '0' && cmd[3] == '0') {
+            DS->cw_tx_queued = 0u;
+        } else {
+            clear_tx_meter_samples();
+            DS->cw_tx_queued = 1u;
+        }
+    } else if (c0 == 'T' && c1 == 'X' && len == 4u) {
+        DS->cw_tx_queued = (cmd[2] != '0') ? 1u : 0u;
+    }
+}
+
+static int radio_cat_cmd(const char *cmd, char *resp_out, size_t resp_cap, uint32_t timeout_ms)
+{
+    if (!cmd)
+        return -3;
+    if (resp_out != NULL && resp_cap == 0u)
+        return -3;
+    const size_t len = cstr_len(cmd);
+    if (len < 3u || len > FXP_CAT_MAX_REQ || cmd[len - 1u] != ';')
+        return -3;
+    for (size_t i = 0u; i < len - 1u; ++i) {
+        const uint8_t ch = (uint8_t)cmd[i];
+        if (ch < 0x20u || ch >= 0x7Fu || ch == ';')
+            return -3;
+    }
+
+    const int want_resp = (resp_out != NULL);
+    const uint32_t wait_ms = timeout_ms ? timeout_ms : 200u;
+
+    /* Only touch NORTi sem/flg when the stock RTOS app pool is active. */
+    if ((int32_t)REG32(0x607C50BCu) > 0) {
+        if (DS->cat_semid <= 0) {
+            int sid = rtos_sem_create(1, 1);
+            if (sid > 0)
+                DS->cat_semid = sid;
+        }
+        if (want_resp && DS->cat_flgid <= 0) {
+            const struct fxp_cflg_params p = { 0u, 0u, "fxp-cat" };
+            int fid = STOCK_PTR(0x77eb8u, cre_flg_fn)(0u, &p);
+            if (fid > 0)
+                DS->cat_flgid = fid;
+        }
+    }
+
+    int locked = 0;
+    if (DS->cat_semid > 0) {
+        if (rtos_sem_wait(DS->cat_semid, want_resp ? wait_ms : 50u) != 0)
+            return -2;
+        locked = 1;
+    }
+
+    cat_update_local_cache(cmd, len);
+
+    const uint8_t seq = (uint8_t)((DS->cat_next_seq % 30u) + 1u);
+    DS->cat_next_seq = seq;
+
+    const int is_cw = cat_is_cw_tx_cmd((uint8_t)cmd[0], (uint8_t)cmd[1],
+                                       (uint8_t)cmd[2], (len > 3u) ? (uint8_t)cmd[3] : 0u);
+    uint32_t cpsr;
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+    if (is_cw)
+        DS->cat_cw_seq_mask |= (1u << seq);
+    else
+        DS->cat_cw_seq_mask &= ~(1u << seq);
+    if (want_resp) {
+        DS->cat_wait_seq = seq;
+        DS->cat_resp_len = 0u;
+        DS->cat_resp_err = 0u;
+        STORE(&DS->cat_resp_done, 0u);
+        STORE(&DS->cat_wait_active, 1u);
+    }
+    __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
+    if (want_resp && DS->cat_flgid > 0)
+        rtos_flg_clear(DS->cat_flgid, 0u);
+
+    for (size_t off = 0u; off < len; off += FXP_CAT_CHUNK_BYTES) {
+        uint8_t pkt[FXP_LINK_BYTES];
+        uint8_t flags = seq;
+        if (off == 0u)
+            flags |= FXP_CAT_FLAG_FIRST;
+        if (off + FXP_CAT_CHUNK_BYTES >= len) {
+            flags |= FXP_CAT_FLAG_EXEC;
+            if (want_resp)
+                flags |= FXP_CAT_FLAG_WANT_RESP;
+        }
+        pkt[0] = FXP_LINK_COMMAND;
+        pkt[1] = FXP_OP_CAT_REQ;
+        pkt[2] = FXP_LINK_MAGIC_B2;
+        pkt[3] = flags;
+        for (size_t i = 0u; i < FXP_CAT_CHUNK_BYTES; ++i)
+            pkt[4u + i] = (off + i < len) ? (uint8_t)cmd[off + i] : 0u;
+        send_fxp_link_pkt_raw(pkt);
+    }
+
+    if (!want_resp) {
+        if (locked)
+            rtos_sem_signal(DS->cat_semid);
+        return 0;
+    }
+
+    const uint32_t start_ms = time_now_ms();
+    const uint32_t deadline = start_ms + wait_ms;
+    uint32_t stuck_polls = 0u;
+    uint32_t last_seen_ms = start_ms;
+    while (!LOAD(&DS->cat_resp_done)) {
+        fxp_link_pump();
+        if (LOAD(&DS->cat_resp_done))
+            break;
+        const uint32_t now = time_now_ms();
+        if ((int32_t)(now - deadline) >= 0)
+            break;
+        if (DS->cat_flgid > 0) {
+            uint32_t rem = deadline - now;
+            if (rem > 20u)
+                rem = 20u;
+            rtos_flg_wait(DS->cat_flgid, 1u, FXP_FLG_WAIT_CLR, NULL, rem);
+        } else {
+            if (now == last_seen_ms) {
+                if (++stuck_polls >= 64u)
+                    break;
+            } else {
+                last_seen_ms = now;
+                stuck_polls = 0u;
+            }
+        }
+    }
+
+    uint8_t done = 0u, err = 0u, rlen = 0u;
+    char local_resp[FXP_CAT_MAX_RESP + 1u];
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+    done = DS->cat_resp_done;
+    err = DS->cat_resp_err;
+    rlen = DS->cat_resp_len;
+    if (rlen > FXP_CAT_MAX_RESP)
+        rlen = FXP_CAT_MAX_RESP;
+    if (done && !err && rlen > 0u)
+        mem_copy_fast(local_resp, DS->cat_resp_buf, rlen);
+    STORE(&DS->cat_wait_active, 0u);
+    __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
+
+    if (locked)
+        rtos_sem_signal(DS->cat_semid);
+
+    if (!done) {
+        resp_out[0] = '\0';
+        return -2;
+    }
+    if (err) {
+        resp_out[0] = '\0';
         return -1;
-    if (wpm)
-        send_cw_wpm(wpm);
-    size_t len = cstr_len(ascii);
-    if (len > 44u) len = 44u;
-    for (size_t off = 0u; off < len; off += 4u) {
-        uint32_t w = 0u;
-        for (size_t i = 0u; i < 4u && off + i < len; ++i)
-            w |= ((uint32_t)(uint8_t)ascii[off + i]) << (i * 8u);
-        send_fxp_link_pkt(FXP_OP_CW_CTRL, FXP_CW_SUB_TEXT_CHUNK, w, 0u);
     }
-    DS->cw_tx_queued = 1u;
-    send_fxp_link_pkt(FXP_OP_CW_CTRL, FXP_CW_SUB_TEXT_FLUSH, 0u, 0u);
-    return 0;
+    size_t copy_n = (rlen < resp_cap - 1u) ? (size_t)rlen : (resp_cap - 1u);
+    if (copy_n > 0u)
+        mem_copy_fast(resp_out, local_resp, copy_n);
+    resp_out[copy_n] = '\0';
+    return (int)copy_n;
 }
 
 static void radio_cw_abort(void)
 {
     DS->cw_tx_queued = 0u;
-    send_fxp_link_pkt(FXP_OP_CW_CTRL, FXP_CW_SUB_ABORT, 0u, 0u);
+    static const uint8_t pkt_ky[FXP_LINK_BYTES] = {
+        FXP_LINK_COMMAND, FXP_OP_CAT_REQ, FXP_LINK_MAGIC_B2,
+        (uint8_t)(FXP_CAT_FLAG_FIRST | FXP_CAT_FLAG_EXEC | FXP_CAT_SEQ_ABORT),
+        'K', 'Y', '0', '0', ';'
+    };
+    static const uint8_t pkt_tx[FXP_LINK_BYTES] = {
+        FXP_LINK_COMMAND, FXP_OP_CAT_REQ, FXP_LINK_MAGIC_B2,
+        (uint8_t)(FXP_CAT_FLAG_FIRST | FXP_CAT_FLAG_EXEC | FXP_CAT_SEQ_ABORT),
+        'T', 'X', '0', ';', 0u
+    };
+    uint32_t cpsr;
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+    drop_cancelled_link_packets(1, pkt_ky);
+    for (int k = 0; k < 2; ++k) {
+        if (EXT->link_p0_wr - EXT->link_p0_rd >= FXP_LINK_P0_CAP)
+            EXT->link_p0_rd++;
+        mem_copy_fast(EXT->link_p0[EXT->link_p0_wr % FXP_LINK_P0_CAP],
+                      k == 0 ? pkt_ky : pkt_tx, FXP_LINK_BYTES);
+        EXT->link_p0_wr++;
+    }
+    __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
+    fxp_link_pump();
 }
 
 static uint16_t raw_swr_to_x100(uint8_t raw_swr)
@@ -873,16 +1147,6 @@ static uint64_t decode_swr_bcd_hz(const volatile uint8_t *bcd5)
         hz = hz * 100u + hi * 10u + lo;
     }
     return hz;
-}
-
-static int radio_swr_open(uint8_t span_idx)
-{
-    DS->swr_span = span_idx & 3u;
-    DS->swr_owned = 1u;
-    DS->swr_closing = 0u;
-    mem_zero_fast(EXT->swr_latched, sizeof(EXT->swr_latched));
-    send_fxp_link_pkt(FXP_OP_SWR_CTRL, 1u, (uint32_t)(span_idx & 3u), 0u);
-    return 0;
 }
 
 static int radio_swr_start(uint8_t span_idx)
@@ -949,6 +1213,13 @@ static int stock_audio_busy(void)
            REG8(0x607C07C2u) || REG8(0x607C07C3u) || REG8(0x607C07C4u);
 }
 
+static inline int16_t clamp_i16(int32_t v)
+{
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
 static void tx_dma_reset(void)
 {
     STORE(&DS->tx_dma_state, 0u);
@@ -959,6 +1230,7 @@ static void tx_dma_reset(void)
     DS->tx_closing = 0u;
     DS->resamp_phase_fp = 0u;
     DS->tx_prev_samp = 0;
+    mem_zero_fast(EXT->tx_hb_hist, sizeof(EXT->tx_hb_hist));
 }
 
 static int audio_set_sample_rate(uint32_t hz)
@@ -968,15 +1240,33 @@ static int audio_set_sample_rate(uint32_t hz)
     DS->sample_rate_hz = hz;
     DS->resamp_phase_fp = 0u;
     DS->tx_prev_samp = 0;
+    mem_zero_fast(EXT->rx_hb_hist, sizeof(EXT->rx_hb_hist));
+    mem_zero_fast(EXT->tx_hb_hist, sizeof(EXT->tx_hb_hist));
+    EXT->rx_hb_phase = 0u;
     return 0;
 }
 
 static void audio_rx_enable(int enabled, int notify_flgid, uint32_t notify_bit)
 {
+    if (enabled) {
+        mem_zero_fast(EXT->rx_hb_hist, sizeof(EXT->rx_hb_hist));
+        EXT->rx_hb_phase = 0u;
+    }
     DS->rx_notify_flgid = notify_flgid;
     DS->rx_notify_bit = notify_bit ? notify_bit : 1u;
     STORE(&DS->rx_enabled, enabled ? 1u : 0u);
 }
+
+/* 23-tap Kaiser (beta=6.0) Half-band FIR Q15 odd-offset taps (center = 16384 = 0.5).
+ * Passband 0..3.2 kHz ripple < 0.06 dB, stopband 4.8..8.0 kHz rejection > 65 dB. */
+enum {
+    HB23_C1  =  10192,
+    HB23_C3  =  -2825,
+    HB23_C5  =   1151,
+    HB23_C7  =   -434,
+    HB23_C9  =    122,
+    HB23_C11 =    -14,
+};
 
 static size_t audio_rx_read(int16_t *pcm_out, size_t max_samples,
                             uint32_t *out_first_sample, uint32_t *out_irq_us)
@@ -996,14 +1286,26 @@ static size_t audio_rx_read(int16_t *pcm_out, size_t max_samples,
         if (out_n > max_samples) out_n = max_samples;
         mem_copy_fast(pcm_out, s->pcm, out_n * sizeof(int16_t));
     } else if (rate == 8000u) {
-        out_n = s->count >> 1;
-        if (out_n > max_samples) out_n = max_samples;
-        for (size_t i = 0u; i < out_n; ++i) {
-            int32_t a = s->pcm[2u * i];
-            int32_t b = s->pcm[2u * i + 1u];
-            int32_t c = (2u * i + 2u < s->count) ? s->pcm[2u * i + 2u] : b;
-            pcm_out[i] = (int16_t)((a + 2 * b + c) >> 2);
+        /* Continuous stateful 23-tap Half-band FIR 2:1 decimator across DMA frames. */
+        const size_t cnt = (s->count <= FXP_RX_MAX_SAMPLES) ? s->count : FXP_RX_MAX_SAMPLES;
+        int16_t *w = EXT->rx_hb_work;
+        mem_copy_fast(w, EXT->rx_hb_hist, 22u * sizeof(int16_t));
+        mem_copy_fast(w + 22u, s->pcm, cnt * sizeof(int16_t));
+        size_t c = 11u + (size_t)(EXT->rx_hb_phase & 1u);
+        const size_t lim = 11u + cnt;
+        while (c < lim && out_n < max_samples) {
+            int32_t acc = ((int32_t)w[c] << 14)
+                + HB23_C1  * ((int32_t)w[c - 1u]  + (int32_t)w[c + 1u])
+                + HB23_C3  * ((int32_t)w[c - 3u]  + (int32_t)w[c + 3u])
+                + HB23_C5  * ((int32_t)w[c - 5u]  + (int32_t)w[c + 5u])
+                + HB23_C7  * ((int32_t)w[c - 7u]  + (int32_t)w[c + 7u])
+                + HB23_C9  * ((int32_t)w[c - 9u]  + (int32_t)w[c + 9u])
+                + HB23_C11 * ((int32_t)w[c - 11u] + (int32_t)w[c + 11u]);
+            pcm_out[out_n++] = clamp_i16((acc + 16384) >> 15);
+            c += 2u;
         }
+        EXT->rx_hb_phase = (uint8_t)((c - lim) & 1u);
+        mem_copy_fast(EXT->rx_hb_hist, w + cnt, 22u * sizeof(int16_t));
         fs_out = s->first_sample >> 1;
     } else {
         out_n = (s->count * 3u) / 4u;
@@ -1062,7 +1364,9 @@ static int audio_tx_start(const struct fxp_tx_params *params, int notify_flgid, 
 {
     if (!audio_tx_available())
         return -1;
+    clear_tx_meter_samples();
     tx_dma_reset();
+    DS->swr_x100 = 100u;
     STORE(&DS->tx_fault, 0u);
     DS->tx_notify_flgid = notify_flgid;
     DS->tx_notify_bit = notify_bit ? notify_bit : 2u;
@@ -1150,13 +1454,23 @@ static size_t audio_tx_write(const int16_t *pcm, size_t samples)
 
     size_t written = 0u;
     if (rate == 8000u) {
+        /* Continuous stateful 23-tap Half-band FIR 1:2 interpolator (flat to 3.2 kHz, >65 dB image rej). */
+        int16_t *h = EXT->tx_hb_hist;
         for (; written < samples; ++written) {
-            int16_t cur = pcm[written];
-            int16_t mid = (int16_t)(((int32_t)DS->tx_prev_samp + (int32_t)cur) >> 1);
-            int16_t pair[2] = { mid, cur };
+            int16_t nxt = pcm[written];
+            int16_t y0 = h[6];
+            int32_t acc = HB23_C1  * ((int32_t)h[6]  + (int32_t)h[7])
+                        + HB23_C3  * ((int32_t)h[5]  + (int32_t)h[8])
+                        + HB23_C5  * ((int32_t)h[4]  + (int32_t)h[9])
+                        + HB23_C7  * ((int32_t)h[3]  + (int32_t)h[10])
+                        + HB23_C9  * ((int32_t)h[2]  + (int32_t)h[11])
+                        + HB23_C11 * ((int32_t)h[1]  + (int32_t)nxt);
+            int16_t pair[2] = { y0, clamp_i16((acc + 8192) >> 14) };
             if (push_tx_pcm_16k(pair, 2u) < 2u)
                 break;
-            DS->tx_prev_samp = cur;
+            for (unsigned j = 0u; j < 11u; ++j)
+                h[j] = h[j + 1u];
+            h[11] = nxt;
         }
         return written;
     }
@@ -1229,6 +1543,39 @@ static void audio_get_stream_info(struct fxp_audio_info *out)
     uint32_t tx_used = LOAD(&DS->tx_wr) - LOAD(&DS->tx_rd);
     out->rx_ring_avail_slots = (uint16_t)rx_q;
     out->tx_ring_free_samples = (uint16_t)(tx_used < FXP_TX_SLOTS ? (FXP_TX_SLOTS - tx_used) * FXP_TX_SAMPLES : 0u);
+}
+
+static void scope_rx_enable(int enabled, int notify_flgid, uint32_t notify_bit)
+{
+    DS->scope_notify_flgid = notify_flgid;
+    DS->scope_notify_bit = notify_bit ? notify_bit : 1u;
+    if (!enabled) {
+        STORE(&DS->scope_enabled, 0u);
+        return;
+    }
+    STORE(&DS->scope_rd, LOAD(&DS->scope_wr));
+    STORE(&DS->scope_enabled, 1u);
+}
+
+static int scope_rx_read(struct fxp_scope_frame *out)
+{
+    if (!out)
+        return 0;
+    const uint32_t rd = LOAD(&DS->scope_rd);
+    if (rd == LOAD(&DS->scope_wr))
+        return 0;
+    const struct fxp_scope_frame *s = &AD->scope_slots[rd % FXP_SCOPE_SLOTS];
+    mem_copy_fast(out, s, sizeof(*out));
+    STORE(&DS->scope_rd, rd + 1u);
+    return 1;
+}
+
+static void scope_get_info(uint32_t *out_total_frames, uint32_t *out_dropped_frames)
+{
+    if (out_total_frames)
+        *out_total_frames = LOAD(&DS->scope_total_frames);
+    if (out_dropped_frames)
+        *out_dropped_frames = LOAD(&DS->scope_dropped_frames);
 }
 
 static void fxp_tx_service(void)
@@ -1338,8 +1685,10 @@ static void fxp_tx_service(void)
         return;
     }
 
-    if (lease == FXP_TX_STATE_COOLDOWN && (int32_t)(now - DS->tx_cooldown_until_ms) >= 0)
+    if (lease == FXP_TX_STATE_COOLDOWN && (int32_t)(now - DS->tx_cooldown_until_ms) >= 0) {
+        STORE(&DS->tx_fault, 0u);
         STORE(&DS->tx_lease_state, FXP_TX_STATE_IDLE);
+    }
 }
 
 /* ---- Direct FatFs with Single Reentrancy Semaphore --------------------- */
@@ -1925,6 +2274,12 @@ static void fxp_mmu_exit(void)
 
 /* ---- Platform Pump & Exit Check ---------------------------------------- */
 
+static int stock_shutdown_requested(void)
+{
+    return REG8(STOCK_UI_LOOP_STATE + STOCK_SHUTDOWN_PENDING) != 0u ||
+           REG8(STOCK_UI_LOOP_STATE + STOCK_SHUTDOWN_COMMAND) == 0x10u;
+}
+
 static void v2_pump_common(void)
 {
     STOCK_PTR(0x41ff8u, void_fn)();
@@ -1961,7 +2316,7 @@ static int v2_exit_requested(void)
 {
     const uint8_t swr = (((const volatile uint8_t *)STOCK_UI_ADDR)[0x6Cu] == 0xEDu);
     const uint8_t swr_foreign = swr && !DS->swr_owned && !DS->swr_closing;
-    return (!LOAD(&DS->active_requested) || swr_foreign) ? 1 : 0;
+    return !LOAD(&DS->active_requested) || swr_foreign || stock_shutdown_requested();
 }
 
 /* ---- Minimal Launcher & V2.0 Context Builder --------------------------- */
@@ -1977,9 +2332,9 @@ static int vfp_bind_gfx_dsp(void *arg)
 static void build_v2_ctx(void)
 {
     struct fxp_v2_ctx *c = &EXT->ctx;
-    mem_zero_fast(c, sizeof(*c));
+    mem_zero_fast(&EXT->ctx, sizeof(EXT->ctx));
     c->abi_version = FXP_ABI_VERSION;
-    c->struct_size = sizeof(*c);
+    c->struct_size = sizeof(EXT->ctx);
 
     size_t n = 0u;
     uintptr_t vbase = (uintptr_t)FXP_PLUGIN_LOAD_BASE + DS->code_slot_bytes;
@@ -2048,15 +2403,9 @@ static void build_v2_ctx(void)
     c->audio.get_stream_info = audio_get_stream_info;
 
     c->radio.get_state      = radio_get_state;
-    c->radio.set_freq_hz    = radio_set_freq_hz;
-    c->radio.set_mode       = radio_set_mode;
-    c->radio.set_filter_hz  = radio_set_filter_hz;
-    c->radio.set_tx_power_dw = radio_set_tx_power_dw;
-    c->radio.set_split_hz   = radio_set_split_hz;
-    c->radio.cw_key         = radio_cw_key;
-    c->radio.cw_send_text   = radio_cw_send_text;
+    c->radio.get_tx_meter   = radio_get_tx_meter;
+    c->radio.cat_cmd        = radio_cat_cmd;
     c->radio.cw_abort       = radio_cw_abort;
-    c->radio.swr_open       = radio_swr_open;
     c->radio.swr_start      = radio_swr_start;
     c->radio.swr_stop       = radio_swr_stop;
     c->radio.swr_close      = radio_swr_close;
@@ -2073,6 +2422,10 @@ static void build_v2_ctx(void)
     c->fs.opendir  = fs_opendir;
     c->fs.readdir  = fs_readdir;
     c->fs.closedir = fs_closedir;
+
+    c->scope.rx_enable = scope_rx_enable;
+    c->scope.rx_read   = scope_rx_read;
+    c->scope.get_info  = scope_get_info;
 }
 
 static void launcher_scan_plugins(void)
@@ -2165,7 +2518,7 @@ static int launcher_draw_vfp(void *arg)
     fbuf[n++] = (char)('0' + hz % 10u);
     fbuf[n] = '\0';
     fxp_gfx_text(s, 56, 6, fbuf, 24u, FXP_COL_TEXT, FXP_COL_TOPBAR, FXP_GFX_TRANSPARENT);
-    fxp_gfx_text(s, 450, 11, "FXP V2.0 LAUNCHER", 14u, FXP_COL_FOCUS, FXP_COL_TOPBAR, FXP_GFX_TRANSPARENT);
+    fxp_gfx_text(s, 450, 11, "FXP V2.1-DEV LAUNCHER", 14u, FXP_COL_FOCUS, FXP_COL_TOPBAR, FXP_GFX_TRANSPARENT);
 
     char clk[10];
     clk[0] = (char)('0' + (dt.hour / 10u) % 10u);
@@ -2306,17 +2659,25 @@ static void launcher_launch_slot(unsigned slot_idx)
         return;
     }
 
-    /* Clear stale input & audio ring state before handing control to plugin */
+    /* Clear stale input & audio ring state before handing control to plugin;
+     * swallow any trailing release of the launcher's OPEN touch so it never
+     * leaks into the plugin's softbar (e.g. FT8 TX NEXT). */
+    DS->touch_suppress_until_up = DS->touch_down;
     DS->in_rd = DS->in_wr = 0u;
     DS->rx_rd = DS->rx_wr = 0u;
     DS->rx_enabled = 0u;
     DS->rx_notify_flgid = 0;
     DS->tx_notify_flgid = 0;
+    DS->scope_rd = DS->scope_wr = 0u;
+    DS->scope_enabled = 0u;
+    DS->scope_notify_flgid = 0;
     DS->key_passthrough_mask = 0u;
     DS->dial_passthrough_mask = 0u;
     DS->sample_rate_hz = 16000u;
     DS->launcher_err[0] = '\0';
 
+    STORE(&DS->cat_wait_active, 0u);
+    STORE(&DS->cat_resp_done, 0u);
     build_v2_ctx();
     DS->plugin_running = 1u;
     struct vfp_plugin_call_arg call = { entry->on_main, &EXT->ctx, 0 };
@@ -2324,15 +2685,20 @@ static void launcher_launch_slot(unsigned slot_idx)
     DS->plugin_running = 0u;
 
     /* Clean safety guard upon plugin return (trusted teardown fallback) */
+    STORE(&DS->cat_wait_active, 0u);
+    STORE(&DS->cat_resp_done, 0u);
     STORE(&DS->rx_enabled, 0u);
+    STORE(&DS->scope_enabled, 0u);
     DS->rx_notify_flgid = 0;
     DS->tx_notify_flgid = 0;
+    DS->scope_notify_flgid = 0;
     if (DS->tx_started_by_us)
         audio_tx_abort();
     if (DS->swr_owned)
         radio_swr_close();
     DS->key_passthrough_mask = 0u;
     DS->dial_passthrough_mask = 0u;
+    DS->touch_suppress_until_up = DS->touch_down;
     DS->in_rd = DS->in_wr = 0u;
     fxp_mmu_set_code_slot(FXP_PLUGIN_MIN_SLOT);
     DS->launcher_dirty = 1u;
@@ -2368,6 +2734,9 @@ static int enter_fxp_mode(void)
 
     DS->swr_owned = 0u;
     DS->swr_closing = 0u;
+    STORE(&DS->cat_wait_active, 0u);
+    STORE(&DS->cat_resp_done, 0u);
+    DS->cat_cw_seq_mask = 0u;
     DS->exit_retries = 0u;
     DS->tx_started_by_us = 0u;
     STORE(&DS->tx_closing, 0u);
@@ -2377,9 +2746,13 @@ static int enter_fxp_mode(void)
     tx_dma_reset();
     DS->in_rd = DS->in_wr = 0u;
     DS->rx_rd = DS->rx_wr = 0u;
+    DS->scope_rd = DS->scope_wr = 0u;
+    DS->scope_enabled = 0u;
     DS->touch_down = 0u;
+    DS->touch_suppress_until_up = 0u;
     DS->rx_notify_flgid = 0;
     DS->tx_notify_flgid = 0;
+    DS->scope_notify_flgid = 0;
     DS->key_passthrough_mask = 0u;
     DS->dial_passthrough_mask = 0u;
 
@@ -2404,11 +2777,33 @@ static int enter_fxp_mode(void)
 
 static void exit_fxp_mode(void)
 {
+    STORE(&DS->cat_wait_active, 0u);
+    STORE(&DS->cat_resp_done, 0u);
+    DS->cat_cw_seq_mask = 0u;
     if (DS->swr_owned)
         radio_swr_close();
-    if (DS->tx_started_by_us)
+    if (DS->tx_started_by_us || LOAD(&DS->tx_lease_state) != FXP_TX_STATE_IDLE)
         audio_tx_abort();
     STORE(&DS->rx_enabled, 0u);
+    STORE(&DS->scope_enabled, 0u);
+
+    /* Wait for any borrowed TX DMA3 frame in L3_FB_ADDR/AD to finish before
+     * tearing down L2 MMU mappings or zeroing L3_FB_ADDR. */
+    const uint32_t dma_wait_end = time_now_ms() + 120u;
+    while (LOAD(&DS->tx_borrowed) != NULL) {
+        fxp_tx_service();
+        fxp_link_pump();
+        if ((int32_t)(time_now_ms() - dma_wait_end) >= 0)
+            break;
+        STOCK_PTR(0x797c8u, int (*)(int))(1);
+    }
+
+    DS->key_passthrough_mask = 0u;
+    DS->dial_passthrough_mask = 0u;
+    DS->in_rd = DS->in_wr;
+    DS->touch_down = 0u;
+    DS->touch_suppress_until_up = 0u;
+    STORE(&DS->tx_fault, 0u);
 
     STOCK_PTR(0x17050u, vdc_ck_fn)(0u, 5u, 1u, NULL);
     fxp_mmu_exit();
@@ -2444,8 +2839,14 @@ static void exit_fxp_mode(void)
     vdc5_latch_fb(5u, L5_FB_A_ADDR);
     DS->l5_latched_fb = 0u;
 
+    uint32_t cpsr;
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+    EXT->link_p1_rd = EXT->link_p1_wr;
+    EXT->link_p2_rd = EXT->link_p2_wr;
+    __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
+
     send_fxp_link_pkt(FXP_OP_MODE_CTRL, 0u, 0u, 0u);
-    DS->exit_retries = 4u;
+    DS->exit_retries = 8u;
     DS->exit_retry_ms = time_now_ms() + 200u;
 }
 
@@ -2460,12 +2861,17 @@ static void init_sram_once(void)
         return;
     }
     mem_zero_fast((void *)FXP_SRAM_EXT_BASE, sizeof(struct fxp_sram_ext));
+    mem_zero_fast((void *)FXP_VFP_STATE_BASE, sizeof(struct fxp_vfp_state));
+    for (unsigned i = 0u; i < 256u; ++i)
+        VFP->tid_to_slot[i] = 0xFFu;
+    STORE(&VFP->magic, FXP_VFP_MAGIC);
     mem_zero_fast((void *)FXP_SRAM_STATE_BASE, sizeof(struct fxp_display_state));
     DS->af_vol = 40u;
     DS->sql_level = 15u;
     DS->vfo_a_hz = 14074000u;
     DS->vfo_b_hz = 7074000u;
     DS->filter_hz = 2400u;
+    DS->mode_b_raw = FXP_MODE_USB;
     DS->cw_wpm = 20u;
     DS->vdd_deci_volts = 120u;
     DS->mode_a_raw = 9u;
@@ -2480,7 +2886,13 @@ static void init_sram_once(void)
 int fxp_ui_worker(uint8_t *r6_ctx)
 {
     init_sram_once();
+    DS->ui_tid = REG8(0x608bfe10u);
     DS->r6_ctx = r6_ctx;
+    if (stock_shutdown_requested()) {
+        if (LOAD(&DS->vram_owned))
+            exit_fxp_mode();
+        return 0;
+    }
     STOCK_PTR(0x41ff8u, void_fn)();
     fxp_tx_service();
     fxp_link_pump();
@@ -2595,6 +3007,11 @@ int fxp_on_hw_touch(uint32_t pressed, uint32_t event, uint32_t detail)
         return 0;
     const uint8_t act = pressed ? (DS->touch_down ? FXP_TOUCH_MOVE : FXP_TOUCH_DOWN) : FXP_TOUCH_UP;
     DS->touch_down = pressed ? 1u : 0u;
+    if (DS->touch_suppress_until_up) {
+        if (!pressed)
+            DS->touch_suppress_until_up = 0u;
+        return 1;
+    }
 
     uint32_t cpsr;
     __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
@@ -2719,6 +3136,36 @@ uint32_t fxp_audio_capture(const volatile uint16_t *frame)
     return orig;
 }
 
+/* Plane 0 RSPI2 RF Scope Capture ISR (hooked @ 0x6044500C): zero VFP */
+void fxp_scope_capture(const volatile uint8_t *frame)
+{
+    STOCK_PTR(0x61394u, stock_scope_fn)(frame);
+    if (!DS || DS->magic != FXP_STATE_MAGIC || !frame)
+        return;
+
+    const uint32_t seq = DS->scope_total_frames + 1u;
+    DS->scope_total_frames = seq;
+    if (!LOAD(&DS->vram_owned) || !LOAD(&DS->scope_enabled))
+        return;
+
+    const uint32_t wr = LOAD(&DS->scope_wr);
+    if (wr - LOAD(&DS->scope_rd) < FXP_SCOPE_SLOTS) {
+        struct fxp_scope_frame *s = &AD->scope_slots[wr % FXP_SCOPE_SLOTS];
+        s->seq = seq;
+        s->capture_us = time_now_us();
+        for (uint32_t i = 0u; i < FXP_SCOPE_HDR_BYTES; ++i)
+            s->hdr[i] = frame[i];
+        for (uint32_t i = 0u; i < FXP_SCOPE_BINS; ++i)
+            s->bins[i] = (uint8_t)(255u - frame[FXP_SCOPE_HDR_BYTES + i]);
+        s->reserved[0] = s->reserved[1] = s->reserved[2] = 0u;
+        STORE(&DS->scope_wr, wr + 1u);
+        if (DS->scope_notify_flgid > 0)
+            STOCK_PTR(0x7a1e0u, set_flg_fn)((uint32_t)DS->scope_notify_flgid, DS->scope_notify_bit);
+    } else {
+        DS->scope_dropped_frames++;
+    }
+}
+
 uint32_t fxp_radio_dma_source(uintptr_t stock)
 {
     if (!DS || DS->magic != FXP_STATE_MAGIC || !DS->tx_started_by_us || LOAD(&DS->tx_fault))
@@ -2774,13 +3221,40 @@ void fxp_radio_dma_done(void)
     }
 }
 
-void fxp_on_uart_packet(uint8_t *packet, uint32_t length)
+int fxp_on_uart_packet(uint8_t *packet, uint32_t length)
 {
     if (!packet || !length)
-        return;
+        return 0;
     init_sram_once();
+    /* Consume FXP magic-tagged 0x43 CAT responses before stock dispatch. */
+    if (packet[0] == FXP_CAT_RESP_CMD && length == FXP_CAT_RESP_BYTES &&
+        packet[1] == FXP_CAT_RESP_MAGIC0 && packet[2] == FXP_CAT_RESP_MAGIC1) {
+        const uint8_t seq = (uint8_t)(packet[3] & FXP_CAT_SEQ_MASK);
+        const uint8_t rflags = packet[4];
+        const uint8_t n = (uint8_t)(rflags & FXP_CAT_RLEN_MASK);
+        const uint8_t more = (rflags & FXP_CAT_RFLAG_MORE) ? 1u : 0u;
+        const uint8_t err = (rflags & FXP_CAT_RFLAG_ERR) ? 1u : 0u;
+        if (LOAD(&DS->cat_wait_active) && seq == DS->cat_wait_seq && !LOAD(&DS->cat_resp_done)) {
+            if (err) {
+                DS->cat_resp_err = 1u;
+                DS->cat_resp_len = 0u;
+                STORE(&DS->cat_resp_done, 1u);
+            } else {
+                const uint8_t cnt = (n > FXP_CAT_RESP_CHUNK_MAX) ? FXP_CAT_RESP_CHUNK_MAX : n;
+                for (uint8_t i = 0u; i < cnt && DS->cat_resp_len < FXP_CAT_MAX_RESP; ++i)
+                    DS->cat_resp_buf[DS->cat_resp_len++] = (char)packet[5u + i];
+                if (!more) {
+                    DS->cat_resp_err = 0u;
+                    STORE(&DS->cat_resp_done, 1u);
+                }
+            }
+            if (LOAD(&DS->cat_resp_done) && DS->cat_flgid > 0)
+                STOCK_PTR(0x7a1e0u, set_flg_fn)((uint32_t)DS->cat_flgid, 1u);
+        }
+        return 1;
+    }
     if (!fxp_link_status_frame(packet[0], length))
-        return;
+        return 0;
 
     if (packet[0] == 0x60u && length > STOCK_CALL_OFFSET + STOCK_CALL_LEN) {
         size_t len = STOCK_CALL_LEN;
@@ -2801,26 +3275,70 @@ void fxp_on_uart_packet(uint8_t *packet, uint32_t length)
     DS->vfo_a_hz = fa ? bswap32(fa) : bswap32(frx);
     DS->tx_freq_hz = bswap32(ftx);
     DS->vfo_b_hz = bswap32(fb);
-    DS->mode_a_raw = packet[7] & 0x0Fu;
+    DS->mode_a_raw = packet[STOCK_VFO_MODE] & 0x1Fu;
+    DS->mode_b_raw = packet[STOCK_VFO_MODE + STOCK_VFO_STRIDE] & 0x1Fu;
+    DS->vfo_focus = packet[STOCK_VFO_FOCUS] >> 7;
     DS->s_meter_raw = packet[30];
+    const unsigned tx_leds = packet[STOCK_STATUS_LEDS] & (STOCK_TX_LED_A | STOCK_TX_LED_B);
+    const uint32_t now = time_now_ms();
+    if (tx_leds) {
+        const unsigned pane = (tx_leds & STOCK_TX_LED_A) ? 0u : STOCK_VFO_STRIDE;
+        const unsigned meter = packet[STOCK_VFO_METER + pane] & 7u;
+        const unsigned level = packet[STOCK_VFO_METER_LEVEL + pane];
+        const int meter_page = (packet[1] & 7u) == STOCK_STATUS_METER_PAGE;
+        if (meter_page || meter == STOCK_METER_PO) {
+            const unsigned lv = meter_page ? packet[STOCK_STATUS_PO] : level;
+            const uint16_t prev = LOAD(&DS->tx_meter_sample[0]);
+            if (lv != 0u || !(prev & TX_METER_VALID) || (uint8_t)prev == 0u ||
+                now - LOAD(&DS->tx_meter_sample_ms[0]) > 250u) {
+                STORE(&DS->tx_meter_sample_ms[0], now);
+                STORE(&DS->tx_meter_sample[0], TX_METER_VALID | TX_METER_NATIVE | lv);
+            }
+        }
+        if (meter_page || meter == STOCK_METER_SWR) {
+            STORE(&DS->tx_meter_sample_ms[1], now);
+            STORE(&DS->tx_meter_sample[1], TX_METER_VALID | TX_METER_NATIVE |
+                  (meter_page ? packet[STOCK_STATUS_SWR] : level));
+        }
+    }
+    STORE(&DS->stock_tx, STOCK_TX_SEEN | (tx_leds ? STOCK_TX_ACTIVE : 0u));
 
     const uint8_t status = packet[FXP_LINK_STATUS_OFFSET];
     if (!(status & FXP_LINK_STATUS_MASK))
-        return;
+        return 0;
     const uint8_t pwr_or_telem = packet[FXP_LINK_POWER_OFFSET];
     const uint8_t flags = packet[FXP_LINK_MODE_FLAGS_OFFSET];
 
     DS->spa_present = (flags & FXP_LINK_SPA) ? 1u : 0u;
     if ((pwr_or_telem & FXP_TELEM_EXT_BIT) == 0u) {
-        DS->tx_power_tenths = (uint16_t)(DS->spa_present ? (pwr_or_telem * 10u) : pwr_or_telem);
+        if (pwr_or_telem <= 100u) {
+            DS->tx_power_tenths = (uint16_t)(DS->spa_present ? (pwr_or_telem * 10u) : pwr_or_telem);
+        } else if (pwr_or_telem >= FXP_TELEM_PO_BASE && pwr_or_telem <= FXP_TELEM_PO_MAX) {
+            if (tx_leds && (!(LOAD(&DS->tx_meter_sample[0]) & TX_METER_NATIVE) ||
+                            now - LOAD(&DS->tx_meter_sample_ms[0]) > TX_METER_HOLD_MS)) {
+                const unsigned lv = ((unsigned)(pwr_or_telem - FXP_TELEM_PO_BASE) * 255u + 12u) / 25u;
+                const uint16_t prev = LOAD(&DS->tx_meter_sample[0]);
+                if (lv != 0u || !(prev & TX_METER_VALID) || (uint8_t)prev == 0u ||
+                    now - LOAD(&DS->tx_meter_sample_ms[0]) > 250u) {
+                    STORE(&DS->tx_meter_sample_ms[0], now);
+                    STORE(&DS->tx_meter_sample[0], TX_METER_VALID | lv);
+                }
+            }
+        }
     } else {
         uint8_t ch = (pwr_or_telem >> FXP_TELEM_CH_SHIFT) & FXP_TELEM_CH_MASK;
         uint8_t v5 = pwr_or_telem & FXP_TELEM_VAL_MASK;
         if (ch == FXP_TELEM_CH_ALC)
             DS->alc_percent = (uint8_t)((v5 * 100u) / 31u);
-        else if (ch == FXP_TELEM_CH_SWR)
-            DS->swr_x100 = (uint16_t)(100u + v5 * 15u);
-        else if (ch == FXP_TELEM_CH_CW_WPM)
+        else if (ch == FXP_TELEM_CH_SWR) {
+            DS->swr_x100 = swr_level_to_x100((unsigned)v5 << 3);
+            /* The existing MAIN telemetry carries the stock SWR meter at five bits. */
+            if (tx_leds && (!(LOAD(&DS->tx_meter_sample[1]) & TX_METER_NATIVE) ||
+                            now - LOAD(&DS->tx_meter_sample_ms[1]) > TX_METER_HOLD_MS)) {
+                STORE(&DS->tx_meter_sample_ms[1], now);
+                STORE(&DS->tx_meter_sample[1], TX_METER_VALID | (v5 << 3));
+            }
+        } else if (ch == FXP_TELEM_CH_CW_WPM)
             DS->cw_wpm = (uint8_t)(v5 * 2u);
         else
             DS->vdd_deci_volts = (uint8_t)(70u + v5 * 3u);
@@ -2828,20 +3346,27 @@ void fxp_on_uart_packet(uint8_t *packet, uint32_t length)
 
     if (flags & FXP_LINK_MODE_TAG) {
         const uint8_t clean_flags = (uint8_t)(flags & ~FXP_LINK_SPA);
-        if ((clean_flags & FXP_LINK_MODE_MASK) != FXP_LINK_MODE_FXP)
+        const int is_fxp = ((clean_flags & FXP_LINK_MODE_MASK) == FXP_LINK_MODE_FXP);
+        if (!is_fxp)
             DS->exit_retries = 0u;
         if (clean_flags != LOAD(&DS->mode_report)) {
             STORE(&DS->mode_report, clean_flags);
-            STORE(&DS->active_requested,
-                  ((clean_flags & FXP_LINK_MODE_MASK) == FXP_LINK_MODE_FXP) ? 1u : 0u);
+            if (!(is_fxp && DS->exit_retries > 0u))
+                STORE(&DS->active_requested, is_fxp ? 1u : 0u);
         }
     }
     DS->rf_status = status;
     DS->tx_phase = status & FXP_LINK_RF_STATE_MASK;
     DS->tx_status_token = (status >> FXP_LINK_TOKEN_SHIFT) & FXP_LINK_TOKEN_MASK;
-    DS->tx_status_ms = time_now_ms();
+    DS->tx_status_ms = now;
 
+    /* Strip the retired meter byte if the previous MAIN build is installed. */
+    if ((status & FXP_LINK_STATUS_TAG) && (packet[29] & 0x80u)) {
+        packet[length - 1u] -= packet[29];
+        packet[29] = 0u;
+    }
     fxp_link_restore_status(packet, length);
+    return 0;
 }
 
 /* Keep references to vectors / handlers visible when gc-sections runs */
@@ -2872,4 +3397,5 @@ const void *const fxp_hook_roots[] __attribute__((section(".fxp_hooks"), used)) 
     (const void *)fxp_heap_hook,
     (const void *)fxp_pool_hook,
     (const void *)fxp_fb_get,
+    (const void *)fxp_scope_capture,
 };

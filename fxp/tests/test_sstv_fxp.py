@@ -252,7 +252,7 @@ def build_arm_sstv(build_dir: Path) -> None:
     plugin = build_dir / "SSTV.FXP"
     build_sstv_v2(plugin, build_dir, build_static_sdk_libs(build_dir / "sdk"))
     info = fxp_pack.inspect_fxp(plugin)
-    assert info["crc_ok"] and info["format_version"] == 3 and info["target_abi"] == "0x0200"
+    assert info["crc_ok"] and info["format_version"] == 3 and info["target_abi"] == "0x0201"
     assert info["code_size"] + info["bss_size"] <= 64 * 1024
 
 

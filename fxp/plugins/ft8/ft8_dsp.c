@@ -1,9 +1,34 @@
 #include "ft8_app.h"
+#include "ft8_deep.h"
 #include "js8_codec.h"
 #include <ft8/constants.h>
 #include <ft8/decode.h>
 #include <ft8/encode.h>
 #include <ft8/message.h>
+
+#ifdef FT8_SIM_TEST
+#define FT8_TRACE(...) ft8_sim_trace(__VA_ARGS__)
+enum { SIM_PHASE_FFT, SIM_PHASE_FIND, SIM_PHASE_QUICK, SIM_PHASE_DEEP, SIM_PHASE_SUB, SIM_PHASE_REFFT, SIM_PHASE_COUNT };
+static double g_sim_phase_ms[SIM_PHASE_COUNT];
+static double g_sim_job_start, g_sim_first_batch, g_sim_last_total;
+static double sim_mark(double *acc, double since)
+{
+    double now = ft8_sim_wall_ms();
+    if (acc)
+        *acc += now - since;
+    return now;
+}
+double ft8_sim_phase_ms(int which)
+{
+    return (which >= 0 && which < SIM_PHASE_COUNT) ? g_sim_phase_ms[which] : 0.0;
+}
+double ft8_sim_job_ms(int which)
+{
+    return which == 0 ? g_sim_first_batch : (which == 1 ? g_sim_last_total : 0.0);
+}
+#else
+#define FT8_TRACE(...) ((void)0)
+#endif
 
 #define FT8_PI            3.14159265358979f
 #define FT8_TWO_PI        6.28318530717959f
@@ -18,6 +43,9 @@
 #define FT8_SIN_LUT_SIZE  (1u << FT8_SIN_LUT_BITS)
 #define FT8_SIN_LUT_MASK  (FT8_SIN_LUT_SIZE - 1u)
 #define FT8_SUB_SEG_SYMS  4
+#define FT8_DEEP_BUDGET_MS 13500u
+#define FT8_DEEP_PASSES 3u
+#define FT8_DEEP_SYNC_MIN 1.3f
 
 enum {
     FT4_SPS = 384,
@@ -92,15 +120,25 @@ struct ft8_dsp_ctx {
     uint32_t work_num_blocks;
     uint32_t snap_blocks;
     uint32_t decode_grid;
+    uint32_t deep_budget_ms;
     uint8_t  pending_parity;
     uint8_t  work_mode;
+    uint8_t  work_deep;
+    volatile uint8_t deep_pass_idx;
+    float    wf_noise_p2;
+    struct ft8_deep_qso_ctx work_qso;
+    struct ft8_deep *deep;
+    float    deep_f[FT8_DEEP_MAX_CANDS];
+    float    deep_x[FT8_DEEP_MAX_CANDS];
+    float    deep_s[FT8_DEEP_MAX_CANDS];
+    uint16_t deep_sub_hash[FT8_MAX_RESULTS * 2];
     struct ft8_sub_item sub_q[FT8_MAX_RESULTS];
     ftx_candidate_t     cands[FT8_CANDIDATES];
     uint16_t            seen_hashes[FT8_MAX_RESULTS];
 
     volatile uint8_t worker_busy;
-    volatile uint8_t results_ready;
-    volatile uint8_t results_parity;
+    uint16_t         published_count;
+    uint8_t          results_parity;
     uint8_t          slot_first_ingest;
     uint16_t         result_count;
     uint16_t         ingested_count;
@@ -356,24 +394,22 @@ struct ft8_dsp_ctx *ft8_dsp_init(const struct fxp_v2_ctx *k,
     size_t fft_bytes = 0u;
     k->dsp.fft_r2c_init(FT8_NFFT, NULL, &fft_bytes);
 
-    /* Allocate large VRAM buffers first, small FAST tables from fast pool */
+    /* Allocate large VRAM buffers first, hot RX FFT & small tables from fast zero-wait SRAM */
     d->pcm_ring    = (int16_t *)ft8_mem_alloc_bulk(FT8_PCM_CAP * sizeof(int16_t), 16u);
     d->pcm_work    = (int16_t *)ft8_mem_alloc_bulk(FT8_PCM_CAP * sizeof(int16_t), 16u);
     d->wf_mag_rx   = (uint8_t *)ft8_mem_alloc_bulk((size_t)FT8_MAX_BLOCKS * 4u * FT8_NUM_BINS, 16u);
     d->wf_mag_work = (uint8_t *)ft8_mem_alloc_bulk((size_t)FT8_MAX_BLOCKS * 4u * FT8_NUM_BINS, 16u);
-    d->hann_win    = (float *)ft8_mem_alloc_bulk(FT8_NFFT * sizeof(float), 16u);
-    d->fft_in_rx   = (float *)ft8_mem_alloc_bulk(FT8_NFFT * sizeof(float), 16u);
-    d->fft_out_rx  = (float *)ft8_mem_alloc_bulk(FT8_FFT_BINS * 2u * sizeof(float), 16u);
-    d->fft_in_work = (float *)ft8_mem_alloc_bulk(FT8_NFFT * sizeof(float), 16u);
-    d->fft_out_work= (float *)ft8_mem_alloc_bulk(FT8_FFT_BINS * 2u * sizeof(float), 16u);
 
     void *fft_buf_rx   = ft8_mem_alloc_fast(fft_bytes, 16u);
     void *fft_buf_work = ft8_mem_alloc_fast(fft_bytes, 16u);
     d->sin_lut         = (float *)ft8_mem_alloc_fast(FT8_SIN_LUT_SIZE * sizeof(float), 16u);
+    d->hann_win        = (float *)ft8_mem_alloc_fast(FT8_NFFT * sizeof(float), 16u);
+    d->fft_in_rx       = (float *)ft8_mem_alloc_fast(FT8_NFFT * sizeof(float), 16u);
+    d->fft_out_rx      = (float *)ft8_mem_alloc_fast(FT8_FFT_BINS * 2u * sizeof(float), 16u);
 
     if (!fft_buf_rx || !fft_buf_work || !d->sin_lut ||
         !d->pcm_ring || !d->pcm_work || !d->wf_mag_rx || !d->wf_mag_work ||
-        !d->hann_win || !d->fft_in_rx || !d->fft_out_rx || !d->fft_in_work || !d->fft_out_work)
+        !d->hann_win || !d->fft_in_rx || !d->fft_out_rx)
         return NULL;
 
     fxp_rt_memset(d->pcm_ring, 0, FT8_PCM_CAP * sizeof(int16_t));
@@ -406,6 +442,19 @@ struct ft8_dsp_ctx *ft8_dsp_init(const struct fxp_v2_ctx *k,
         d->ft4_hann_win[n] = 0.5f * (1.0f - k->dsp.fast_cosf(FT8_TWO_PI * n / (FT4_NFFT - 1u)));
     init_gfsk_pulse(d->gfsk_pulse, 2.0f);
     init_gfsk_pulse(d->ft4_gfsk_pulse, 1.0f);
+    d->deep = ft8_deep_create(d->sin_lut, FT8_SIN_LUT_SIZE);
+    /* Deep FFT scratch (16384 floats) and work FFT buffers (5122 floats) are strictly
+     * sequential on ft8_decode_task; sharing them saves 20 KiB of bulk VRAM. */
+    float *deep_scr = ft8_deep_fft_scratch(d->deep);
+    if (deep_scr) {
+        d->fft_in_work  = deep_scr;
+        d->fft_out_work = deep_scr + FT8_NFFT;
+    } else {
+        d->fft_in_work  = (float *)ft8_mem_alloc_bulk(FT8_NFFT * sizeof(float), 16u);
+        d->fft_out_work = (float *)ft8_mem_alloc_bulk(FT8_FFT_BINS * 2u * sizeof(float), 16u);
+        if (!d->fft_in_work || !d->fft_out_work)
+            return NULL;
+    }
     return d;
 }
 
@@ -499,6 +548,9 @@ static void parse_decoded_fields(const struct ft8_dsp_ctx *d,
     row->is_cq = (fxp_rt_strcmp(tok[0], "CQ") == 0) ? 1u : 0u;
     if (offs->types[0] == FTX_FIELD_TOKEN_WITH_ARG && tok[0][0] == 'C' && tok[0][1] == 'Q')
         row->is_cq = 1u;
+    row->is_rr_or_73 = (fxp_rt_strcmp(tok[2], "RR") == 0 ||
+                        fxp_rt_strcmp(tok[2], "RRR") == 0 ||
+                        fxp_rt_strcmp(tok[2], "RR73") == 0) ? 1u : 0u;
 
     const char *rcp = NULL;
     const char *snd = NULL;
@@ -521,11 +573,19 @@ static void parse_decoded_fields(const struct ft8_dsp_ctx *d,
     if (snd && offs->offsets[1] >= 0)
         row->sender = (uint8_t)(row->is_cq ? (tok[2][0] && offs->types[1] == FTX_FIELD_TOKEN ? offs->offsets[2] : offs->offsets[1])
                                            : offs->offsets[1]);
+    row->grid[0] = '\0';
     row->distance_km = FT8_DISTANCE_UNKNOWN;
-    if (grd && d->decode_grid) {
+    if (grd && fxp_rt_strcmp(grd, "RR73") != 0) {
         uint32_t rg = ft8_loc_parse(grd);
-        if (rg)
-            row->distance_km = ft8_loc_distance_km(d->decode_grid, rg);
+        if (rg) {
+            row->grid[0] = (char)((rg >> 24) & 0xFFu);
+            row->grid[1] = (char)((rg >> 16) & 0xFFu);
+            row->grid[2] = (char)((rg >> 8)  & 0xFFu);
+            row->grid[3] = (char)(rg & 0xFFu);
+            row->grid[4] = '\0';
+            if (d->decode_grid)
+                row->distance_km = ft8_loc_distance_km(d->decode_grid, rg);
+        }
     }
 }
 
@@ -591,7 +651,6 @@ static void subtract_candidate_from_work(struct ft8_dsp_ctx *d, const ftx_messag
 {
     uint8_t tones[FT8_TX_SYMBOLS];
     ft8_encode(msg->payload, tones);
-
     /* Coarse-to-fine local refinement so residual |df| <= 0.25 Hz, |dt| <= 2.5 ms */
     float best_f = f0_nom;
     int32_t best_t = t0_nom;
@@ -709,7 +768,8 @@ int ft8_dsp_slot_ready(const struct ft8_dsp_ctx *d)
                 __atomic_load_n(&d->slot_ready_flag, __ATOMIC_ACQUIRE);
 }
 
-int ft8_dsp_prepare_decode(struct ft8_dsp_ctx *d, uint8_t parity)
+int ft8_dsp_prepare_decode(struct ft8_dsp_ctx *d, uint8_t parity, uint8_t deep,
+                           uint32_t budget_ms, const struct ft8_deep_qso_ctx *qso)
 {
     if (!d)
         return -1;
@@ -736,23 +796,354 @@ int ft8_dsp_prepare_decode(struct ft8_dsp_ctx *d, uint8_t parity)
                       (size_t)snap_blocks * 4u * (mode == MODE_FT4 ? FT4_NUM_BINS : FT8_NUM_BINS));
 
     d->work_mode = (uint8_t)mode;
+    d->work_deep = deep && d->deep && mode == MODE_FT8;
+    d->deep_budget_ms = budget_ms ? budget_ms : FT8_DEEP_BUDGET_MS;
+    if (qso)
+        d->work_qso = *qso;
+    else
+        fxp_rt_memset(&d->work_qso, 0, sizeof(d->work_qso));
+    if (d->work_deep)
+        ft8_deep_set_qso(d->deep, &d->work_qso);
     d->sealed_len = snap_len;
     d->work_num_blocks = total_blocks;
     d->snap_blocks = snap_blocks;
     d->pending_parity = parity;
+    d->results_parity = parity;
     d->decode_grid = __atomic_load_n(&d->local_grid, __ATOMIC_ACQUIRE);
     d->result_count = 0u;
     d->ingested_count = 0u;
     d->slot_first_ingest = 1u;
-    __atomic_store_n(&d->results_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->deep_pass_idx, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->published_count, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&d->worker_busy, 1u, __ATOMIC_RELEASE);
     return 0;
+}
+
+static float g_wf_pwr_lut[256];
+static uint8_t g_wf_pwr_ready = 0u;
+
+static void ensure_wf_pwr_lut(void)
+{
+    if (g_wf_pwr_ready)
+        return;
+    /* Relative linear power table: 10^(0.05 * (v - 120)), unity at v=120 (-60 dBFS). */
+    float v = 1.0e-6f;
+    for (unsigned i = 0u; i < 256u; ++i) {
+        g_wf_pwr_lut[i] = v;
+        v *= 1.122018454f; /* 10^(0.05) = +0.5 dB per LSB */
+    }
+    g_wf_pwr_ready = 1u;
+}
+
+static void compute_wf_noise_floor(struct ft8_dsp_ctx *d)
+{
+    ensure_wf_pwr_lut();
+    d->wf_noise_p2 = 0.0f;
+    if (!d->wf_mag_work || !d->fft_in_work || d->work_num_blocks == 0u)
+        return;
+    unsigned num_bins = (d->work_mode == MODE_FT4) ? FT4_NUM_BINS : FT8_NUM_BINS;
+    unsigned nblk = d->work_num_blocks;
+    float *avg = d->fft_in_work;
+    const float inv_n = 1.0f / (float)nblk;
+    for (unsigned k = 0u; k < num_bins; ++k)
+        avg[k] = 0.0f;
+    for (unsigned b = 0u; b < nblk; ++b) {
+        const uint8_t *row = d->wf_mag_work + (size_t)b * 4u * num_bins;
+        for (unsigned k = 0u; k < num_bins; ++k)
+            avg[k] += g_wf_pwr_lut[row[k]];
+    }
+    for (unsigned k = 0u; k < num_bins; ++k)
+        avg[k] *= inv_n;
+    /* Shell sort to obtain 30th-percentile passband noise floor (immune to >60% occupancy). */
+    for (unsigned gap = num_bins / 2u; gap; gap >>= 1u) {
+        for (unsigned i = gap; i < num_bins; ++i) {
+            float x = avg[i];
+            unsigned j = i;
+            while (j >= gap && avg[j - gap] > x) {
+                avg[j] = avg[j - gap];
+                j -= gap;
+            }
+            avg[j] = x;
+        }
+    }
+    d->wf_noise_p2 = avg[(num_bins * 30u) / 100u];
+}
+
+static int estimate_wf_snr_db(const struct ft8_dsp_ctx *d, const uint8_t *tones, unsigned num_syms,
+                              float f0_hz, int32_t t0_samp, int fallback_snr)
+{
+    if (!d || !d->wf_mag_work || !tones || !num_syms || d->wf_noise_p2 <= 0.0f)
+        return fallback_snr;
+    ensure_wf_pwr_lut();
+    const int is_ft4 = (d->work_mode == MODE_FT4);
+    const unsigned num_bins = is_ft4 ? FT4_NUM_BINS : FT8_NUM_BINS;
+    const int first_bin = is_ft4 ? FT4_MIN_BIN : FT8_MIN_BIN;
+    const int sps = (int)ft8_modes[d->work_mode].symbol_samples;
+    const int half_sps = sps / 2;
+    const float half_bin_hz = 0.5f * ((float)FT8_SAMPLE_RATE / (float)sps);
+
+    int f0_idx = (int)(f0_hz / half_bin_hz + 0.5f) - first_bin * 2;
+    int q_t = (t0_samp >= 0) ? ((t0_samp + half_sps / 2) / half_sps)
+                             : -(((-t0_samp) + half_sps / 2) / half_sps);
+    const int max_steps = (int)(d->work_num_blocks * 2u);
+    const int max_fi = (int)(num_bins * 2u);
+
+    /* Evaluate both q_t-1 (true start_sample from ft8_deep) and q_t (waterfall step from
+     * ft8_lib quick pass) and pick the window alignment centered on the symbol energy. */
+    float best_avg = 0.0f;
+    unsigned best_used = 0u;
+    for (int d_st = -1; d_st <= 0; ++d_st) {
+        int st0 = q_t + d_st;
+        float p_sum = 0.0f;
+        unsigned used = 0u;
+        for (unsigned sym = 0u; sym < num_syms; ++sym) {
+            int st = st0 + 2 * (int)sym;
+            int fi = f0_idx + 2 * (int)(tones[sym] & 7u);
+            if (st < 0 || st >= max_steps || fi < 0 || fi >= max_fi)
+                continue;
+            const uint8_t *row = d->wf_mag_work + ((size_t)st * 2u + (size_t)(fi & 1)) * num_bins;
+            p_sum += g_wf_pwr_lut[row[fi >> 1]];
+            ++used;
+        }
+        if (used >= 16u) {
+            float avg = p_sum / (float)used;
+            if (avg > best_avg) {
+                best_avg = avg;
+                best_used = used;
+            }
+        }
+    }
+    if (best_used < 16u)
+        return fallback_snr;
+
+    float ratio = best_avg / d->wf_noise_p2 - 1.0f;
+    if (ratio < 0.05f)
+        ratio = 0.05f;
+    /* Convert centered 2-symbol Hann FFT bin power (ENBW=7.00 Hz for 1-symbol tone in FT8,
+     * 23.33 Hz in FT4) + 30th-percentile floor bias to WSJT-X 2500 Hz reference SNR. */
+    float bw_off = is_ft4 ? -20.8f : -26.0f;
+    float snr_f = 10.0f * d->k->dsp.fast_log10f(ratio) + bw_off;
+    int snr = (int)(snr_f >= 0.0f ? (snr_f + 0.5f) : (snr_f - 0.5f));
+    if (snr < -24) snr = -24;
+    if (snr > 40) snr = 40;
+    return snr;
+}
+
+static int add_result(struct ft8_dsp_ctx *d, const ftx_message_t *msg,
+                      const uint8_t *js8_payload, uint16_t hash, float f0_hz,
+                      int32_t t0_samp, int snr_db)
+{
+    for (uint16_t i = 0; i < d->result_count; ++i)
+        if (d->seen_hashes[i] == hash)
+            return 0;
+
+    ftx_message_offsets_t offs;
+    char text[FT8_MESSAGE_CHARS] = {0};
+    if (js8_payload) {
+        if (!js8_unpack_frame(js8_payload, d->k, text, sizeof(text)))
+            return 0;
+    } else if (ftx_message_decode(msg, &d->hash_if, text, &offs) != FTX_MESSAGE_RC_OK || !text[0]) {
+        return 0;
+    }
+
+    d->seen_hashes[d->result_count] = hash;
+    struct ft8_rx_row *row = &d->results[d->result_count++];
+    fxp_rt_memset(row, 0, sizeof(*row));
+    fxp_rt_strlcpy(row->text, text, sizeof(row->text));
+    row->frequency_hz = (uint16_t)(f0_hz + 0.5f);
+    if (snr_db < -24) snr_db = -24;
+    if (snr_db > 40) snr_db = 40;
+    row->snr_db = (int8_t)snr_db;
+    int dt_ms = t0_samp / 8 - ft8_modes[d->work_mode].signal_ms;
+    row->offset_ms = (int16_t)dt_ms;
+    row->dt_ms = (int16_t)dt_ms;
+    row->slot_parity = d->pending_parity;
+    if (js8_payload)
+        row->distance_km = FT8_DISTANCE_UNKNOWN;
+    else
+        parse_decoded_fields(d, &offs, row);
+    return 1;
+}
+
+static void publish_results(struct ft8_dsp_ctx *d)
+{
+#ifdef FT8_SIM_TEST
+    if (d->result_count > 0u && g_sim_first_batch < 0.0)
+        g_sim_first_batch = ft8_sim_wall_ms() - g_sim_job_start;
+#endif
+    __atomic_store_n(&d->published_count, d->result_count, __ATOMIC_RELEASE);
+}
+
+static int deep_budget_remaining(const struct ft8_dsp_ctx *d, uint32_t deadline,
+                                 const volatile int *stop_req)
+{
+    return (!stop_req || !__atomic_load_n(stop_req, __ATOMIC_ACQUIRE)) &&
+           (int32_t)(deadline - d->k->time.now_ms()) > 0;
+}
+
+/* Record one deep-decoded station: verify unpack, subtract from pcm_work, remember for a7,
+   and stream immediately to the UI column if not already displayed. Returns 1 if subtracted. */
+static int accept_deep_result(struct ft8_dsp_ctx *d, const struct ft8_deep_result *decoded,
+                              unsigned *total_subs)
+{
+    for (unsigned j = 0; j < *total_subs; ++j)
+        if (d->deep_sub_hash[j] == decoded->message.hash)
+            return 0;
+    if (*total_subs >= FT8_MAX_RESULTS * 2u)
+        return 0;
+
+    /* Only real messages are subtracted: CRC-valid bit patterns that do not unpack are noise. */
+    ftx_message_offsets_t offs;
+    char text[FT8_MESSAGE_CHARS];
+    if (ftx_message_decode(&decoded->message, &d->hash_if, text, &offs) != FTX_MESSAGE_RC_OK || !text[0])
+        return 0;
+
+    d->deep_sub_hash[(*total_subs)++] = decoded->message.hash;
+    uint8_t tones[FT8_TX_SYMBOLS];
+    ft8_encode(decoded->message.payload, tones);
+    int snr_db = estimate_wf_snr_db(d, tones, FT8_TX_SYMBOLS, decoded->frequency_hz,
+                                    decoded->start_sample, decoded->snr_db);
+    ft8_deep_subtract(d->deep, d->pcm_work, d->sealed_len, tones, decoded->frequency_hz,
+                      (float)decoded->start_sample / (float)FT8_SAMPLE_RATE);
+    ft8_deep_a7_record(d->deep, d->pending_parity, decoded->frequency_hz, decoded->start_sample, text);
+
+    if (d->result_count < FT8_MAX_RESULTS &&
+        add_result(d, &decoded->message, NULL, decoded->message.hash, decoded->frequency_hz,
+                   decoded->start_sample, snr_db))
+        publish_results(d);
+    return 1;
+}
+
+/* Deep scan of one pass: channelizer is built ONCE at pass start, then every decoded signal
+   is subtracted from pcm_work in place (next pass refreshes the channelizer & waterfall).
+   Returns the number of signals subtracted in this pass. */
+static unsigned deep_scan(struct ft8_dsp_ctx *d, uint32_t deadline, const volatile int *stop_req,
+                          unsigned pass_no, unsigned *total_subs)
+{
+    (void)pass_no;
+    ft8_deep_begin(d->deep, d->pcm_work, d->sealed_len);
+    int num_cands = ft8_deep_candidates(d->deep, d->wf_mag_work, d->work_num_blocks * FT8_TIME_OSR,
+                                        FT8_DEEP_SYNC_MIN, d->deep_f, d->deep_x, d->deep_s);
+    FT8_TRACE("pass%u deep: cands=%d", pass_no, num_cands);
+    unsigned pass_subs = 0u;
+    float pass_f[FT8_MAX_RESULTS];
+    int32_t pass_t[FT8_MAX_RESULTS];
+    unsigned pass_seen = 0u;
+    for (int i = 0; i < num_cands && d->result_count < FT8_MAX_RESULTS; ++i) {
+        if (!deep_budget_remaining(d, deadline, stop_req))
+            break;
+        /* ft8-dec runs at lowest priority (P8), so P4 audio and P6 UI preempt automatically.
+         * Yield only every 32 candidates (each NORTi dly_tsk(1) costs 10 ms on real hardware). */
+        if ((i & 31) == 31)
+            d->k->rtos.yield();
+
+        /* Skip +/-3.125 Hz sidelobes of a station already decoded & subtracted in this pass. */
+        int near_dup = 0;
+        int32_t cand_t = (int32_t)((d->deep_x[i] + 0.5f) * (float)FT8_SAMPLE_RATE);
+        for (unsigned k = 0; k < pass_seen && !near_dup; ++k) {
+            float df = d->deep_f[i] - pass_f[k];
+            int32_t dt = cand_t - pass_t[k];
+            if (df >= -3.5f && df <= 3.5f && dt >= -1280 && dt <= 1280)
+                near_dup = 1;
+        }
+        if (near_dup)
+            continue;
+
+        struct ft8_deep_result decoded;
+        if (!ft8_deep_decode(d->deep, d->deep_f[i], d->deep_x[i], &decoded))
+            continue;
+        FT8_TRACE("deep pass%u cand%d f=%.1f xdt=%+.2f sync=%.2f -> %.1f Hz dt=%d hits=%u snr=%d ap=%u",
+                  pass_no, i, d->deep_f[i], d->deep_x[i], d->deep_s[i], decoded.frequency_hz,
+                  decoded.start_sample / 8 - ft8_modes[MODE_FT8].signal_ms,
+                  decoded.hits, decoded.snr_db, decoded.ap_type);
+
+        if (accept_deep_result(d, &decoded, total_subs)) {
+            if (pass_seen < FT8_MAX_RESULTS) {
+                pass_f[pass_seen] = decoded.frequency_hz;
+                pass_t[pass_seen] = decoded.start_sample;
+                ++pass_seen;
+            }
+            ++pass_subs;
+        }
+    }
+    return pass_subs;
+}
+
+static void run_quick_pass(struct ft8_dsp_ctx *d, const ftx_waterfall_t *wf,
+                           const struct ft8_mode_spec *mode, float tone_spacing, int first_bin,
+                           int queue_subs, unsigned *sub_count, const volatile int *stop_req)
+{
+    int num_cands = d->work_mode == MODE_JS8 ? js8_find_candidates(wf, FT8_CANDIDATES, d->cands)
+                                             : ftx_find_candidates(wf, FT8_CANDIDATES, d->cands, 10);
+    if (num_cands <= 0)
+        return;
+
+    d->k->rtos.yield();
+    for (int ci = 0; ci < num_cands && d->result_count < FT8_MAX_RESULTS; ++ci) {
+        if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
+            return;
+        if ((ci & 31) == 31)
+            d->k->rtos.yield();
+
+        const ftx_candidate_t *cand = &d->cands[ci];
+        float f0_hz = (first_bin + cand->freq_offset + 0.5f * cand->freq_sub) * tone_spacing;
+        if (f0_hz < 200.0f || f0_hz > 2950.0f)
+            continue;
+
+        ftx_message_t msg;
+        uint8_t js8_payload[11];
+        const uint8_t *js8 = NULL;
+        uint16_t hash;
+        if (d->work_mode == MODE_JS8) {
+            if (!js8_decode_candidate(wf, cand, js8_payload, &hash))
+                continue;
+            js8 = js8_payload;
+        } else {
+            ftx_decode_status_t status = {0};
+            ftx_message_init(&msg);
+            if (!ftx_decode_candidate(wf, cand, 20, &msg, &status))
+                continue;
+            hash = msg.hash;
+        }
+
+        int32_t t0_samp = ((int32_t)cand->time_offset * 2 + cand->time_sub) *
+                          (mode->symbol_samples / 2);
+        int snr_db = cand->score / 2 - 26;
+        if (d->work_mode != MODE_JS8) {
+            uint8_t tones[FT8_MAX_TX_SYMBOLS];
+            if (d->work_mode == MODE_FT4)
+                ft4_encode(msg.payload, tones);
+            else
+                ft8_encode(msg.payload, tones);
+            snr_db = estimate_wf_snr_db(d, tones, mode->symbols, f0_hz, t0_samp, snr_db);
+        }
+        if (add_result(d, &msg, js8, hash, f0_hz, t0_samp, snr_db)) {
+            publish_results(d);
+            if (queue_subs && sub_count && *sub_count < FT8_MAX_RESULTS) {
+                struct ft8_sub_item *si = &d->sub_q[(*sub_count)++];
+                si->msg = msg;
+                si->f0_hz = f0_hz;
+                si->t0_samp = t0_samp;
+            }
+        }
+    }
 }
 
 void ft8_dsp_run_decode(struct ft8_dsp_ctx *d, const volatile int *stop_req)
 {
     if (!d)
         return;
+
+#ifdef FT8_SIM_TEST
+    for (unsigned i = 0; i < SIM_PHASE_COUNT; ++i)
+        g_sim_phase_ms[i] = 0.0;
+    g_sim_first_batch = -1.0;
+    double mark = ft8_sim_wall_ms();
+    g_sim_job_start = mark;
+#define SIM_MARK(acc) (mark = sim_mark(acc, mark))
+#else
+#define SIM_MARK(acc) ((void)0)
+#endif
 
     /* Finish any trailing RX FFT blocks not yet computed */
     for (uint32_t blk = d->snap_blocks; blk < d->work_num_blocks; ++blk) {
@@ -763,9 +1154,12 @@ void ft8_dsp_run_decode(struct ft8_dsp_ctx *d, const volatile int *stop_req)
         else
             compute_block_fft_core(d, d->pcm_work, blk,
                                    d->fft_cfg_work, d->fft_in_work, d->fft_out_work, d->wf_mag_work, 0);
-        if ((blk & 7u) == 7u)
+        if ((blk & 31u) == 31u)
             d->k->rtos.yield();
     }
+    SIM_MARK(&g_sim_phase_ms[SIM_PHASE_FFT]);
+
+    compute_wf_noise_floor(d);
 
     ftx_waterfall_t wf;
     init_wf_struct(d, &wf);
@@ -773,123 +1167,113 @@ void ft8_dsp_run_decode(struct ft8_dsp_ctx *d, const volatile int *stop_req)
     float tone_spacing = (float)FT8_SAMPLE_RATE / mode->symbol_samples;
     int first_bin = d->work_mode == MODE_FT4 ? FT4_MIN_BIN : FT8_MIN_BIN;
 
-    for (uint8_t pass = 0u; pass < 2u; ++pass) {
-        if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
-            break;
-        if (d->result_count >= FT8_MAX_RESULTS)
-            break;
+    if (!d->work_deep) {
+        /* Quick FT8 (2 passes), FT4, or JS8: stream each decoded station immediately. */
+        unsigned max_passes = (d->work_mode == MODE_FT8) ? 2u : 1u;
+        for (unsigned pass = 0; pass < max_passes; ++pass) {
+            if ((stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE)) ||
+                d->result_count >= FT8_MAX_RESULTS)
+                break;
 
-        int num_cands = d->work_mode == MODE_JS8 ? js8_find_candidates(&wf, FT8_CANDIDATES, d->cands)
-                                                : ftx_find_candidates(&wf, FT8_CANDIDATES, d->cands, 10);
-        if (num_cands <= 0)
-            break;
+            unsigned sub_count = 0u;
+            int want_sub = (d->work_mode == MODE_FT8 && pass + 1u < max_passes);
+            run_quick_pass(d, &wf, mode, tone_spacing, first_bin, want_sub, &sub_count, stop_req);
+            SIM_MARK(&g_sim_phase_ms[SIM_PHASE_QUICK]);
+            FT8_TRACE("pass%u quick: results=%u subs=%u", pass, d->result_count, sub_count);
 
-        d->k->rtos.yield();
+            if (!want_sub || sub_count == 0u || d->result_count >= FT8_MAX_RESULTS)
+                break;
 
-        int pass_decoded = 0;
-        uint16_t sub_count = 0u;
-
-        for (int ci = 0; ci < num_cands && d->result_count < FT8_MAX_RESULTS; ++ci) {
-            if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
-                goto done;
-            if ((ci & 7) == 7)
+            for (unsigned si = 0; si < sub_count; ++si) {
+                if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
+                    goto done;
+                subtract_candidate_from_work(d, &d->sub_q[si].msg, d->sub_q[si].f0_hz, d->sub_q[si].t0_samp);
                 d->k->rtos.yield();
-
-            const ftx_candidate_t *cand = &d->cands[ci];
-            float f0_hz = (first_bin + cand->freq_offset + 0.5f * (float)cand->freq_sub) * tone_spacing;
-            if (f0_hz < 200.0f || f0_hz > 2950.0f)
-                continue;
-
-            ftx_message_t msg;
-            ftx_message_offsets_t offs;
-            char text[FT8_MESSAGE_CHARS] = {0};
-            uint8_t js8_payload[11];
-            uint16_t hash;
-            if (d->work_mode == MODE_JS8) {
-                if (!js8_decode_candidate(&wf, cand, js8_payload, &hash))
-                    continue;
-            } else {
-                ftx_decode_status_t status = {0};
-                ftx_message_init(&msg);
-                if (!ftx_decode_candidate(&wf, cand, 20, &msg, &status))
-                    continue;
-                hash = msg.hash;
             }
+            SIM_MARK(&g_sim_phase_ms[SIM_PHASE_SUB]);
 
-            bool dup = false;
-            for (uint16_t s = 0u; s < d->result_count; ++s) {
-                if (d->seen_hashes[s] == hash) {
-                    dup = true;
-                    break;
-                }
+            for (uint32_t blk = 0; blk < d->work_num_blocks; ++blk) {
+                if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
+                    goto done;
+                compute_block_fft_core(d, d->pcm_work, blk,
+                                       d->fft_cfg_work, d->fft_in_work, d->fft_out_work, d->wf_mag_work, 0);
+                if ((blk & 7u) == 7u)
+                    d->k->rtos.yield();
             }
-            if (dup)
-                continue;
-            if (d->work_mode == MODE_JS8) {
-                if (!js8_unpack_frame(js8_payload, d->k, text, sizeof(text)))
-                    continue;
-            } else if (ftx_message_decode(&msg, &d->hash_if, text, &offs) != FTX_MESSAGE_RC_OK || !text[0]) {
-                continue;
-            }
-
-            d->seen_hashes[d->result_count] = hash;
-            struct ft8_rx_row *row = &d->results[d->result_count];
-            fxp_rt_memset(row, 0, sizeof(*row));
-            fxp_rt_strlcpy(row->text, text, sizeof(row->text));
-            row->frequency_hz = (uint16_t)(f0_hz + 0.5f);
-
-            int snr = (cand->score / 2) - 26;
-            if (snr < -28) snr = -28;
-            if (snr > 40) snr = 40;
-            row->snr_db = (int8_t)snr;
-
-            int32_t t0_samp = (cand->time_offset * 2 + cand->time_sub) * (mode->symbol_samples / 2);
-            int dt_ms = t0_samp / 8 - mode->signal_ms;
-            row->offset_ms = (int16_t)dt_ms;
-            row->dt_ms = (int16_t)dt_ms;
-            row->slot_parity = d->pending_parity;
-
-            if (d->work_mode == MODE_JS8)
-                row->distance_km = FT8_DISTANCE_UNKNOWN;
-            else
-                parse_decoded_fields(d, &offs, row);
-            d->result_count++;
-            pass_decoded++;
-
-            if (d->work_mode == MODE_FT8 && pass == 0u && sub_count < FT8_MAX_RESULTS) {
-                struct ft8_sub_item *si = &d->sub_q[sub_count++];
-                si->msg = msg;
-                si->f0_hz = f0_hz;
-                si->t0_samp = t0_samp;
-            }
+            SIM_MARK(&g_sim_phase_ms[SIM_PHASE_REFFT]);
         }
+        goto done;
+    }
 
-        if (d->result_count > d->ingested_count) {
-            d->results_parity = d->pending_parity;
-            __atomic_store_n(&d->results_ready, 1u, __ATOMIC_RELEASE);
-        }
+    /* Deep FT8 path:
+       1) Pass-0 quick scan streams strong stations within ~100-300 ms (no quick subtraction).
+       2) Up to 3 WSJT-X-style deep passes with per-pass channelizer build + fast GFSK
+          subtraction + waterfall refresh between passes, bounded by dynamic slot budget.
+       3) Cross-slot a7 AP pass on stations seen 30s earlier in the same parity column. */
+    uint32_t budget = d->deep_budget_ms ? d->deep_budget_ms : FT8_DEEP_BUDGET_MS;
+    uint32_t deadline = d->k->time.now_ms() + budget;
 
-        if (pass != 0u || pass_decoded == 0 || d->result_count >= FT8_MAX_RESULTS || sub_count == 0u)
+    if (!stop_req || !__atomic_load_n(stop_req, __ATOMIC_ACQUIRE)) {
+        run_quick_pass(d, &wf, mode, tone_spacing, first_bin, 0, NULL, stop_req);
+        SIM_MARK(&g_sim_phase_ms[SIM_PHASE_QUICK]);
+        FT8_TRACE("quick-0: results=%u", d->result_count);
+    }
+
+    unsigned total_subs = 0u;
+    unsigned last_pass_subs = 0u;
+    for (unsigned pass = 0; pass < FT8_DEEP_PASSES; ++pass) {
+        if (!deep_budget_remaining(d, deadline, stop_req) || d->result_count >= FT8_MAX_RESULTS)
             break;
 
-        for (uint16_t si = 0u; si < sub_count; ++si) {
-            if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
-                goto done;
-            subtract_candidate_from_work(d, &d->sub_q[si].msg, d->sub_q[si].f0_hz, d->sub_q[si].t0_samp);
-            d->k->rtos.yield();
-        }
+        __atomic_store_n(&d->deep_pass_idx, (uint8_t)(pass + 1u), __ATOMIC_RELEASE);
+        last_pass_subs = deep_scan(d, deadline, stop_req, pass, &total_subs);
+        SIM_MARK(&g_sim_phase_ms[SIM_PHASE_DEEP]);
 
-        for (uint32_t blk = 0u; blk < d->work_num_blocks; ++blk) {
-            if (stop_req && __atomic_load_n(stop_req, __ATOMIC_ACQUIRE))
+        if (last_pass_subs == 0u || pass + 1u >= FT8_DEEP_PASSES ||
+            d->result_count >= FT8_MAX_RESULTS || !deep_budget_remaining(d, deadline, stop_req))
+            break;
+
+        for (uint32_t blk = 0; blk < d->work_num_blocks; ++blk) {
+            if (!deep_budget_remaining(d, deadline, stop_req))
                 goto done;
             compute_block_fft_core(d, d->pcm_work, blk,
                                    d->fft_cfg_work, d->fft_in_work, d->fft_out_work, d->wf_mag_work, 0);
             if ((blk & 7u) == 7u)
                 d->k->rtos.yield();
         }
+        SIM_MARK(&g_sim_phase_ms[SIM_PHASE_REFFT]);
+    }
+
+    if (deep_budget_remaining(d, deadline, stop_req) && d->result_count < FT8_MAX_RESULTS) {
+        int a7_n = ft8_deep_a7_count(d->deep, d->pending_parity);
+        if (a7_n > 0) {
+            __atomic_store_n(&d->deep_pass_idx, 4u, __ATOMIC_RELEASE);
+            if (last_pass_subs > 0u)
+                ft8_deep_begin(d->deep, d->pcm_work, d->sealed_len);
+            for (int ai = 0; ai < a7_n && d->result_count < FT8_MAX_RESULTS; ++ai) {
+                if (!deep_budget_remaining(d, deadline, stop_req))
+                    break;
+                if ((ai & 7) == 7)
+                    d->k->rtos.yield();
+                struct ft8_deep_result decoded;
+                if (ft8_deep_a7_try(d->deep, d->pending_parity, ai, &decoded)) {
+                    FT8_TRACE("deep a7[%d] -> %.1f Hz dt=%d hits=%u snr=%d", ai, decoded.frequency_hz,
+                              decoded.start_sample / 8 - ft8_modes[MODE_FT8].signal_ms,
+                              decoded.hits, decoded.snr_db);
+                    accept_deep_result(d, &decoded, &total_subs);
+                }
+            }
+            SIM_MARK(&g_sim_phase_ms[SIM_PHASE_DEEP]);
+        }
     }
 
 done:
+#ifdef FT8_SIM_TEST
+    g_sim_last_total = ft8_sim_wall_ms() - g_sim_job_start;
+    if (g_sim_first_batch < 0.0)
+        g_sim_first_batch = g_sim_last_total;
+#endif
+    __atomic_store_n(&d->deep_pass_idx, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&d->worker_busy, 0u, __ATOMIC_RELEASE);
 }
 
@@ -898,18 +1282,74 @@ int ft8_dsp_worker_busy(const struct ft8_dsp_ctx *d)
     return d ? (int)__atomic_load_n(&d->worker_busy, __ATOMIC_ACQUIRE) : 0;
 }
 
+uint8_t ft8_dsp_deep_pass(const struct ft8_dsp_ctx *d)
+{
+    return d ? __atomic_load_n(&d->deep_pass_idx, __ATOMIC_ACQUIRE) : 0u;
+}
+
+#ifdef FT8_SIM_TEST
+void ft8_dsp_restore_pcm(struct ft8_dsp_ctx *d, const int16_t *src, int n)
+{
+    uint32_t count = d->sealed_len < (uint32_t)n ? d->sealed_len : (uint32_t)n;
+    FT8_TRACE("restore: sealed_len=%u pcm_len=%u busy=%d n=%d count=%u work=%p deep_pcm=%p deep_len=%u",
+              d->sealed_len, d->pcm_len, ft8_dsp_worker_busy(d), n, count, (void *)d->pcm_work,
+              ft8_deep_pcm(d->deep), ft8_deep_len(d->deep));
+    if (d->pcm_work && src)
+        fxp_rt_memcpy(d->pcm_work, src, count * sizeof(int16_t));
+}
+#endif
+
+#ifdef FT8_SIM_TEST
+int ft8_dsp_deep_probe3(struct ft8_dsp_ctx *d, float f0, float xdt, float base, float step, int n, float *out, int *info)
+{
+    extern int ft8_sim_deep_probe3_impl(struct ft8_deep *, float, float, float, float, int, float *, int *);
+    ft8_deep_begin(d->deep, d->pcm_work, d->sealed_len);
+    return ft8_sim_deep_probe3_impl(d->deep, f0, xdt, base, step, n, out, info);
+}
+void ft8_dsp_deep_stats(struct ft8_dsp_ctx *d, int *out)
+{
+    extern void ft8_sim_deep_stat_impl(int *);
+    (void)d;
+    ft8_sim_deep_stat_impl(out);
+}
+void ft8_dsp_deep_fftcheck(struct ft8_dsp_ctx *d, float *out)
+{
+    extern void ft8_sim_deep_fftcheck_impl(struct ft8_deep *, float *);
+    ft8_sim_deep_fftcheck_impl(d->deep, out);
+}
+void ft8_dsp_deep_spec(struct ft8_dsp_ctx *d, int blk, int first_bin, int count, float *dst)
+{
+    extern void ft8_sim_deep_spec_impl(struct ft8_deep *, int, int, int, float *);
+    ft8_deep_begin(d->deep, d->pcm_work, d->sealed_len);
+    ft8_sim_deep_spec_impl(d->deep, blk, first_bin, count, dst);
+}
+int ft8_dsp_deep_dump(struct ft8_dsp_ctx *d, float f0, float *dst, int cap)
+{
+    extern int ft8_sim_deep_dump_impl(struct ft8_deep *, float, float *, int);
+    ft8_deep_begin(d->deep, d->pcm_work, d->sealed_len);
+    return ft8_sim_deep_dump_impl(d->deep, f0, dst, cap);
+}
+#endif
+
+int ft8_dsp_deep_available(const struct ft8_dsp_ctx *d)
+{
+    return d && d->deep;
+}
+
 void ft8_dsp_clear_results(struct ft8_dsp_ctx *d)
 {
-    __atomic_store_n(&d->results_ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->published_count, 0u, __ATOMIC_RELEASE);
 }
 
 size_t ft8_dsp_take_decoded(struct ft8_dsp_ctx *d, struct ft8_rx_row *out, size_t cap,
                             uint8_t *out_parity, int *out_is_first_batch)
 {
-    if (!d || !__atomic_load_n(&d->results_ready, __ATOMIC_ACQUIRE))
+    if (!d)
         return 0u;
-    size_t avail = (d->result_count > d->ingested_count)
-                 ? (size_t)(d->result_count - d->ingested_count) : 0u;
+    uint16_t published = __atomic_load_n(&d->published_count, __ATOMIC_ACQUIRE);
+    if (published <= d->ingested_count)
+        return 0u;
+    size_t avail = (size_t)(published - d->ingested_count);
     size_t n = (avail < cap) ? avail : cap;
     if (out && n > 0u)
         fxp_rt_memcpy(out, d->results + d->ingested_count, n * sizeof(struct ft8_rx_row));
@@ -920,8 +1360,6 @@ size_t ft8_dsp_take_decoded(struct ft8_dsp_ctx *d, struct ft8_rx_row *out, size_
     if (n > 0u)
         d->slot_first_ingest = 0u;
     d->ingested_count = (uint16_t)(d->ingested_count + n);
-    if (d->ingested_count >= d->result_count)
-        __atomic_store_n(&d->results_ready, 0u, __ATOMIC_RELEASE);
     return n;
 }
 
@@ -1070,9 +1508,22 @@ void ft8_loc_format(uint32_t grid, char out[7])
     out[4] = '\0';
 }
 
+static float local_sqrtf(float x)
+{
+    if (x <= 0.0f) return 0.0f;
+    union { float f; uint32_t u; } v;
+    v.f = x;
+    v.u = (v.u >> 1) + 0x1FC00000u;
+    float y = v.f;
+    for (int i = 0; i < 4; ++i)
+        y = 0.5f * (y + x / y);
+    return y;
+}
+
 uint16_t ft8_loc_distance_km(uint32_t g1, uint32_t g2)
 {
     if (!g1 || !g2 || !g_hash_ctx) return FT8_DISTANCE_UNKNOWN;
+    if (g1 == g2) return 0u;
     const float deg2rad = FT8_PI / 180.0f;
     float lon1 = -180.0f + (float)(((g1 >> 24) & 0xFFu) - 'A') * 20.0f + (float)(((g1 >> 8) & 0xFFu) - '0') * 2.0f + 1.0f;
     float lat1 = -90.0f  + (float)(((g1 >> 16) & 0xFFu) - 'A') * 10.0f + (float)((g1 & 0xFFu) - '0') + 0.5f;
@@ -1086,17 +1537,9 @@ uint16_t ft8_loc_distance_km(uint32_t g1, uint32_t g2)
     float a = sdlat * sdlat + k->dsp.fast_cosf(lat1 * deg2rad) * k->dsp.fast_cosf(lat2 * deg2rad) * sdlon * sdlon;
     if (a < 0.0f) a = 0.0f;
     if (a > 1.0f) a = 1.0f;
-    float sqa = 0.5f * (a + 1.0f);
-    if (a > 0.0f) {
-        sqa = a;
-        for (int i = 0; i < 6; ++i) sqa = 0.5f * (sqa + a / (sqa > 1e-9f ? sqa : 1e-9f));
-    }
-    float s1ma = 1.0f - a;
-    float sqb = 0.5f;
-    if (s1ma > 0.0f) {
-        sqb = s1ma;
-        for (int i = 0; i < 6; ++i) sqb = 0.5f * (sqb + s1ma / (sqb > 1e-9f ? sqb : 1e-9f));
-    }
+    float sqa = local_sqrtf(a);
+    float sqb = local_sqrtf(1.0f - a);
     float c = 2.0f * k->dsp.fast_atan2f(sqa, sqb);
     return (uint16_t)(6371.0f * c + 0.5f);
 }
+

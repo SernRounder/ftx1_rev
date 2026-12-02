@@ -246,7 +246,11 @@ void fxp_gfx_line(struct fxp_surface *s, int x0, int y0, int x1, int y1, uint16_
 
 void fxp_gfx_aa_line(struct fxp_surface *s, float x0, float y0, float x1, float y1, uint16_t color, uint8_t alpha255)
 {
-    if (!s || !s->pixels || alpha255 == 0u)
+    if (!s || !s->pixels || alpha255 == 0u || s->width == 0u || s->height == 0u)
+        return;
+    /* Reject NaN / Inf / wildly out-of-range coordinates so the raster loop is always bounded. */
+    if (!(x0 >= -4096.0f && x0 <= 4096.0f && y0 >= -4096.0f && y0 <= 4096.0f &&
+          x1 >= -4096.0f && x1 <= 4096.0f && y1 >= -4096.0f && y1 <= 4096.0f))
         return;
     float dx = x1 - x0;
     float dy = y1 - y0;
@@ -265,8 +269,13 @@ void fxp_gfx_aa_line(struct fxp_surface *s, float x0, float y0, float x1, float 
     dy = y1 - y0;
     float grad = (dx > 1e-4f) ? (dy / dx) : 0.0f;
 
+    int max_x = (int)(steep ? s->height : s->width) - 1;
     int ix0 = (int)(x0 + 0.5f);
     int ix1 = (int)(x1 + 0.5f);
+    if (ix1 < 0 || ix0 > max_x)
+        return;
+    if (ix0 < 0) ix0 = 0;
+    if (ix1 > max_x) ix1 = max_x;
     float intery = y0 + grad * ((float)ix0 - x0);
     for (int x = ix0; x <= ix1; ++x) {
         int iy = (int)intery;

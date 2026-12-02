@@ -22,7 +22,7 @@ enum fxp_category {
 struct fxp_manifest {
     uint32_t magic;                /* 0x000: FXP_MAGIC ("FXP2") */
     uint16_t format_version;       /* 0x004: 3 */
-    uint16_t target_abi;           /* 0x006: FXP_ABI_VERSION (0x0200) */
+    uint16_t target_abi;           /* 0x006: FXP_ABI_VERSION (0x0201) */
     char     plugin_id[20];        /* 0x008: unique lowercase slug */
     char     title[28];            /* 0x01C: Launcher display title */
     char     author[16];           /* 0x038 */

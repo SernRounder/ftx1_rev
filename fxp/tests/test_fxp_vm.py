@@ -1,4 +1,4 @@
-"""End-to-end Unicorn VM verification of FXP v2.0 DISPLAY & MAIN firmware builds."""
+"""End-to-end Unicorn VM verification of FXP v2.1-dev DISPLAY & MAIN firmware builds."""
 
 import json
 import math
@@ -21,7 +21,7 @@ from unicorn.arm_const import (
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT / "patch"
 VM_DIR = PATCH / "vm"
-OUT_DIR = ROOT / "outputs/fxp-v2.0"
+OUT_DIR = ROOT / "outputs/fxp-v2.1-dev"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 if str(PATCH) not in sys.path:
@@ -43,6 +43,41 @@ L4_B_ADDR = 0x602EE000
 L5_ADDR = L5_A_ADDR
 ARENA_LO = 0x60177000
 ARENA_HI = 0x603A9800
+
+
+def reassemble_cat_reqs(frames) -> list[str]:
+    out: list[str] = []
+    cur_seq = None
+    cur = bytearray()
+    for c, d in frames:
+        if c != 0xE8 or len(d) < 8 or d[0] != 0x10 or d[1] != 0xF8:
+            continue
+        flags = d[2]
+        seq = flags & 0x1F
+        chunk = bytes(b for b in d[3:8] if b != 0)
+        if flags & 0x80:
+            cur_seq = seq
+            cur = bytearray(chunk)
+        elif seq == cur_seq:
+            cur.extend(chunk)
+        if flags & 0x40:
+            out.append(cur.decode("ascii"))
+            cur_seq = None
+            cur = bytearray()
+    return out
+
+
+def make_main_cat_resp_43(seq: int, payload: bytes, *, more: bool = False, err: bool = False) -> bytes:
+    assert len(payload) <= 29
+    pkt = bytearray(35)
+    pkt[0] = 0x43
+    pkt[1] = 0xF8
+    pkt[2] = 0xCA
+    pkt[3] = seq & 0x1F
+    pkt[4] = (0x80 if err else 0) | (0x40 if more else 0) | len(payload)
+    pkt[5:5 + len(payload)] = payload
+    pkt[-1] = sum(pkt[:-1]) & 0xFF
+    return bytes(pkt)
 
 
 def u32(uc, addr):
@@ -112,11 +147,12 @@ def build_uart_frame(opcode, data_size, mutator=None):
     return bytes(payload) + bytes((chk,))
 
 
-def make_main_ui_20(fxp_active=False, freq_hz=14_074_000, meter=0x48, rev=0x08, token=1, swr_open=False, swr_pkt=None):
+def make_main_ui_20(fxp_active=False, freq_hz=14_074_000, meter=0x48, rev=0x08, token=1,
+                    swr_open=False, swr_pkt=None, rx_mode=1, tx_power=None, tx_swr=None):
     def fill(p):
         p[1] = 0x01
         p[5] = 0x04          # valid (< 10 at p[6], p[6] stays 0)
-        p[7] = 0x09          # mode_a = 9 (DATA-U, < 12)
+        p[7] = 0x09          # Stock TX status, separate from the operating mode
         struct.pack_into(">I", p, 10, freq_hz)
         struct.pack_into(">I", p, 14, freq_hz)
         struct.pack_into(">I", p, 0x12, freq_hz)
@@ -127,14 +163,19 @@ def make_main_ui_20(fxp_active=False, freq_hz=14_074_000, meter=0x48, rev=0x08, 
         p[0x6C] = 0xED if swr_open else 0x05
         if swr_pkt is not None:
             p[0x5E : 0x5E + len(swr_pkt)] = swr_pkt
-        p[0xA3] = 0x01
+        p[0xA3] = rx_mode
         p[0xCF] = meter
         p[0xEF] = 0x01
         p[0x11B] = (meter + 0x10) & 0xFF
         # Piggybacked FXP status/mode bytes
-        p[9] = 0x80 | (token & 0x07)  # FXP_LINK_STATUS_TAG | IDLE
+        p[9] = 0x80 | ((token & 0x07) << 2)  # FXP_LINK_STATUS_TAG | token | IDLE
         p[32] = 10  # 10W / 1.0W
         p[33] = 0x80 | (rev & 0x78) | (0x02 if fxp_active else 0x00)
+        if tx_power is not None:
+            p[9], p[31] = 0x83, 0x02  # CW is BUSY for leases and the stock TX LED is red.
+            p[0xCE], p[0xCF] = 0x20, tx_power
+        if tx_swr is not None:
+            p[32] = 0xA0 | (tx_swr >> 3)
 
     return build_uart_frame(0x20, 314, fill)
 
@@ -336,7 +377,8 @@ def run_tests() -> None:
     spec_fxp = OUT_DIR / "sd/FTX-1/PLUGINS/SPECTRUM.FXP"
     sstv_fxp = OUT_DIR / "sd/FTX-1/PLUGINS/SSTV.FXP"
     swr_fxp = OUT_DIR / "sd/FTX-1/PLUGINS/SWR.FXP"
-    assert all(p.exists() for p in (disp_sfl, main_sfl, spec_fxp, sstv_fxp, swr_fxp)), "Run build_fxp_release.py first"
+    cw_fxp = OUT_DIR / "sd/FTX-1/PLUGINS/CW.FXP"
+    assert all(p.exists() for p in (disp_sfl, main_sfl, spec_fxp, sstv_fxp, swr_fxp, cw_fxp)), "Run build_fxp_release.py first"
 
     image = read_display_sfl(disp_sfl)
     stock = (ROOT / "work/dec/display/display.bin").read_bytes()
@@ -604,9 +646,9 @@ def run_tests() -> None:
         f"Expected FUNC key intercepted in Launcher without 0xE0 leak, got {board.main.frames}"
     )
 
-    # Verify V2.0 native code loaded into WB-Cached elastic slot @ 0x60100000
+    # Verify V2.1-dev native code loaded into WB-Cached elastic slot @ 0x60100000
     abi_v, hdr_sz, on_main = struct.unpack_from("<3I", bytes(uc.mem_read(0x60100000, 12)), 0)
-    assert abi_v == 0x0200 and hdr_sz == 12 and on_main != 0, f"Bad FXP2 entry at 0x60100000: {(abi_v, hdr_sz, hex(on_main))}"
+    assert abi_v == 0x0201 and hdr_sz == 12 and on_main != 0, f"Bad FXP2 entry at 0x60100000: {(abi_v, hdr_sz, hex(on_main))}"
 
     # Verify root UI priority was raised from 8 -> 6 and custom BG DSP task ran cleanly
     assert r"I:\FTX-1\PLUGINS\DATA\specmodem\macros.txt" in fat.files, "Expected V2 direct FatFs write on SPECTRUM startup"
@@ -650,9 +692,11 @@ def run_tests() -> None:
     board.call_debug(0x128B0, 0x0303, 0)
     board.run(120)
     e0_frames = [(c, d) for c, d in board.main.frames if c == 0xE0]
-    e8_freq_frames = [(c, d) for c, d in board.main.frames if c == 0xE8 and len(d) >= 7 and d[0] == 3 and d[1] == 0xF8]
+    cat_cmds = reassemble_cat_reqs(board.main.frames)
     assert not e0_frames, f"BAND button should NOT leak as 0xE0: {e0_frames}"
-    assert e8_freq_frames, f"Expected FXP_OP_SET_FREQ (0xE8 03 F8 ...) on SCIF5 TX, got {board.main.frames}"
+    assert any(cmd.startswith("FA") and cmd.endswith(";") and len(cmd) == 12 for cmd in cat_cmds), (
+        f"Expected FA CAT frequency command via FXP_OP_CAT_REQ (0xE8 10 F8 ...), got cmds={cat_cmds} frames={board.main.frames}"
+    )
 
     board.main.frames.clear()
     board.call_debug(0x128B0, 0x0301, 1)  # S-DX press & release -> stock 0x604128B0 pass-through!
@@ -755,11 +799,10 @@ def run_tests() -> None:
 
     # Tune must wait for MAIN to release the sweep window and restore its center.
     tap(460, 465)
-    assert not any(c == 0xE8 and d[:2] == b"\x03\xf8" for c, d in board.main.frames)
+    assert not any(cmd.startswith("FA") for cmd in reassemble_cat_reqs(board.main.frames))
     send_and_run(make_main_ui_20(fxp_active=True), extra_ms=100)
-    freqs = [struct.unpack_from("<I", d, 3)[0]
-             for c, d in board.main.frames if c == 0xE8 and d[:2] == b"\x03\xf8"]
-    assert freqs == [14_049_000], freqs
+    fa_cmds = [cmd for cmd in reassemble_cat_reqs(board.main.frames) if cmd.startswith("FA")]
+    assert fa_cmds == ["FA014049000;"], fa_cmds
     tap(730, 465)
     board.run(160)
     path = r"I:\FTX-1\PLUGINS\DATA\swrscan\SWR_14074K.CSV"
@@ -818,6 +861,128 @@ def run_tests() -> None:
 
     save_composite_main_png(uc, OUT_DIR / "vm_03_exit_restored.png")
     print(f"[7/7] Clean V2.0 exit & L3/L4 S-meter restoration verified (L3 nz={l3_restored_nz}, L4 nz={l4_restored_nz})")
+
+    # Add CW only after the other launcher checks so their card order stays fixed.
+    fat.files[r"I:\FTX-1\PLUGINS\CW.FXP"] = bytearray(cw_fxp.read_bytes())
+    send_and_run(make_main_ui_20(fxp_active=True, rev=0x18), extra_ms=130)
+    tap(140, 142)
+    board.call_debug(0x128B0, 0x0322, 1)
+    board.call_debug(0x128B0, 0x0322, 0)
+    board.run(180)
+    assert bytes(uc.mem_read(0x60100000, 64)) == cw_fxp.read_bytes()[512:576]
+
+    def cw_pixels(x, y, width, height=1):
+        fb = last_latched_l5[0]
+        return b"".join(bytes(uc.mem_read(fb + 2 * (row * 800 + x), 2 * width))
+                        for row in range(y, y + height))
+
+    rx_green = struct.pack("<H", 0x2689)
+    tx_red = struct.pack("<H", 0xE186)
+    assert cw_pixels(9, 7, 1) == rx_green, "CW opened in native RX without an RX badge"
+    usb_mode = cw_pixels(250, 8, 170, 20)
+    rx_header = cw_pixels(0, 36, 319, 22)
+    save_rgb565_png(uc, last_latched_l5[0], OUT_DIR / "vm_cw_usb.png")
+    send_and_run(make_main_ui_20(fxp_active=True, rev=0x18, rx_mode=3), extra_ms=125)
+    assert cw_pixels(250, 8, 170, 20) != usb_mode, "CW top bar failed to follow a mode change"
+
+    tx_dispatch = []
+
+    def record_tx_dispatch(cpu, address, _size, _data):
+        if cpu.reg_read(UC_ARM_REG_R2) == 0x13C:
+            frame = cpu.mem_read(cpu.reg_read(UC_ARM_REG_R1), 0x13C)
+            if frame[0] == 0x20 and frame[31] == 0x02:
+                tx_dispatch.append((address, frame[0xCF], cpu.mem_read(0x607BF004, 1)[0]))
+
+    for entry in (0x604C9D00, 0x604C965C):
+        uc.hook_add(UC_HOOK_CODE, record_tx_dispatch, begin=entry, end=entry)
+
+    def cw_rf_sample(power, swr):
+        send_and_run(make_main_ui_20(fxp_active=True, rev=0x18, rx_mode=3,
+                                    tx_power=power, tx_swr=swr), extra_ms=125)
+
+    cw_rf_sample(96, 56)
+    assert tx_dispatch[:2] == [(0x604C9D00, 96, 1), (0x604C965C, 96, 1)], \
+        "MAIN status did not reach both FXP and stock UART dispatch while CW owned VRAM"
+    assert cw_pixels(9, 7, 1) == tx_red, "CW did not indicate native TX"
+    assert cw_pixels(573, 7, 1) == tx_red, "CW status badge still showed RX during external TX"
+    assert cw_pixels(0, 36, 319, 22) != rx_header, "CW TX meters did not replace the RX header"
+    po_low = cw_pixels(139, 46, 60)
+    swr_low = cw_pixels(5, 37, 99, 20)
+    cw_rf_sample(192, 124)
+    assert cw_pixels(139, 46, 60) != po_low, "CW PO meter did not follow the native power sample"
+    assert cw_pixels(5, 37, 99, 20) != swr_low, "CW SWR value did not follow the native SWR sample"
+    save_rgb565_png(uc, last_latched_l5[0], OUT_DIR / "vm_cw_tx.png")
+    send_and_run(make_main_ui_20(fxp_active=True, rev=0x18, rx_mode=3), extra_ms=125)
+    assert cw_pixels(9, 7, 1) == rx_green, "CW did not return to the RX badge"
+    assert cw_pixels(0, 36, 319, 22) == rx_header, "CW header did not return to RX"
+
+    tap(600, 455)  # Hardware CW memory playback, before the PA is keyed.
+    board.run(120)
+    assert cw_pixels(9, 7, 1) == rx_green, "CW SEND showed actual TX before the PA keyed"
+    cw_rf_sample(96, 56)
+    assert cw_pixels(9, 7, 1) == tx_red, "CW SEND did not show TX after the PA keyed"
+    assert cw_pixels(139, 46, 1) == struct.pack("<H", 0xFD60), "CW SEND did not show measured PO"
+
+    # End-to-end SCIF5 RX check: magic-tagged 0x43 CAT reply is consumed by fxp_uart_readback
+    # without entering stock 0x604C965C or disturbing the active plugin / stock state.
+    cat43_hits = []
+
+    def record_cat43(cpu, address, _size, _data):
+        if cpu.reg_read(UC_ARM_REG_R2) == 35:
+            frame = bytes(cpu.mem_read(cpu.reg_read(UC_ARM_REG_R1), 4))
+            if frame[:3] == b"\x43\xF8\xCA":
+                cat43_hits.append(address)
+
+    for entry in (0x604C9D00, 0x604C965C):
+        uc.hook_add(UC_HOOK_CODE, record_cat43, begin=entry, end=entry)
+    send_and_run(make_main_cat_resp_43(3, b"SS0550000;"), extra_ms=60)
+    assert cat43_hits == [0x604C9D00], f"Expected magic 0x43 consumed at 0x604C9D00 only, got {[hex(x) for x in cat43_hits]}"
+
+    # Regression: abort prior HW CW, enter DATA-U -> spin SUB DIAL -> trigger DATA-U TX FAULT
+    # -> BACK (0x030A) twice to stock UI -> verify stale FXP status frame with new rev is ignored
+    # during exit_retries, VRAM is released, and MAIN DIAL still reaches stock encoder send (0x60414D30).
+    board.call_debug(0x128B0, 0x030A, 1)  # Abort active HW CW playback from line 919
+    board.call_debug(0x128B0, 0x030A, 0)
+    board.run(80)
+    send_and_run(make_main_ui_20(fxp_active=True, rev=0x18, rx_mode=9), extra_ms=100)  # DATA-U
+    for _ in range(25):
+        board.call_debug(0x14EB0, 0x01, 1)
+    board.run(60)
+    tap(600, 455)  # SEND in DATA-U (triggers audio TX request -> 600ms timeout TX FAULT)
+    board.run(700)
+    board.call_debug(0x128B0, 0x030A, 1)  # BACK exits CW -> launcher
+    board.call_debug(0x128B0, 0x030A, 0)
+    board.run(140)
+    board.call_debug(0x128B0, 0x030A, 1)  # BACK exits launcher -> stock main UI
+    board.call_debug(0x128B0, 0x030A, 0)
+    board.run(180)
+    # Stale FXP-active status frame (even with bumped rev) during exit_retries must NOT re-enter FXP mode!
+    send_and_run(make_main_ui_20(fxp_active=True, rev=0x28, rx_mode=9), extra_ms=80)
+    vram_act = bytes(uc.mem_read(0x607BF004, 2))
+    assert vram_act == b"\x00\x00", f"Stale FXP status frame re-entered FXP during exit_retries: {vram_act.hex()}"
+    send_and_run(make_main_ui_20(fxp_active=False, rev=0x30, rx_mode=9), extra_ms=80)
+    enc_send_hits = []
+    uc.hook_add(UC_HOOK_CODE, lambda _u, _a, _s, _p: enc_send_hits.append(1),
+                begin=0x60414D30, end=0x60414D30)
+    board.call_debug(0x14EB0, 0x00, 1)  # MAIN DIAL tick in stock UI
+    board.run(60)
+    assert enc_send_hits, "MAIN DIAL did not reach stock encoder send after CW DATA-U TX fault + BACK exit"
+
+    # Re-enter CW briefly to verify clean stock power-off shutdown after CW teardown.
+    send_and_run(make_main_ui_20(fxp_active=True, rev=0x38, rx_mode=3), extra_ms=130)
+    tap(140, 142)
+    board.call_debug(0x128B0, 0x0322, 1)
+    board.call_debug(0x128B0, 0x0322, 0)
+    board.run(140)
+
+    shutdown_vram = []
+    uc.hook_add(UC_HOOK_CODE, lambda u, *args: shutdown_vram.append(u.mem_read(0x607BF004, 1)[0]),
+                begin=0x60415F2C, end=0x60415F2C)
+    board.call_debug(0x128B0, 0x031F, 2)
+    board.run(200)
+    assert shutdown_vram and shutdown_vram[0] == 0, "Stock shutdown did not run after FXP released the UI"
+    assert r"I:\FTX-1\PLUGINS\DATA\cwskim\config.bin" in fat.files, "CW did not finish normal teardown"
+    print("      CW live RX mode, TX meters, DATA-U fault+BACK recovery, and stock shutdown verified")
 
 
 if __name__ == "__main__":

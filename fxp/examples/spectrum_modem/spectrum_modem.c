@@ -372,7 +372,7 @@ static int spectrum_main(const struct fxp_v2_ctx *k)
                 } else if (ev.code == FXP_KEY_BAND) {
                     static const uint64_t digi_freqs[] = { 7074000ull, 10136000ull, 14070000ull, 21070000ull };
                     s->band_idx = (uint8_t)((s->band_idx + 1u) & 3u);
-                    k->radio.set_freq_hz(0, digi_freqs[s->band_idx]);
+                    fxp_cat_set_freq_hz(k, 0, digi_freqs[s->band_idx]);
                     k->input.beep(1u);
                     need_draw = 1;
                 } else if (ev.code == FXP_KEY_FAST) {
@@ -392,7 +392,7 @@ static int spectrum_main(const struct fxp_v2_ctx *k)
                     else if (sl == 1) {
                         static const uint64_t digi_freqs[] = { 7074000ull, 10136000ull, 14070000ull, 21070000ull };
                         s->band_idx = (uint8_t)((s->band_idx + 1u) & 3u);
-                        k->radio.set_freq_hz(0, digi_freqs[s->band_idx]);
+                        fxp_cat_set_freq_hz(k, 0, digi_freqs[s->band_idx]);
                     } else if (sl == 2) {
                         toggle_tx(s);
                     } else if (sl == 3) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification suite for FXP V2.0 Exokernel platform (Thumb-2 + NEON ARM + live sim)."""
+"""End-to-end verification suite for FXP V2.1-dev Exokernel platform (Thumb-2 + NEON ARM + live sim)."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def build_arm_v2_and_package(build_dir: Path) -> Path:
     sdk_lib = build_dir / "libfxp_v2.a"
     run([ZIG, "ar", "rcs", sdk_lib, rt_obj, tlsf_obj])
 
-    print("[2/5] Cross-compiling V2.0 SPECTRUM.FXP (FXP2 / ABI 0x0200)...")
+    print("[2/5] Cross-compiling V2.0 SPECTRUM.FXP (FXP2 / ABI 0x0201)...")
     ex_dir = FXP_DIR / "examples/spectrum_modem"
     elf = build_dir / "spectrum_v2.elf"
     ld_script = FXP_DIR / "ld/fxp_plugin.ld"
@@ -78,8 +78,8 @@ def build_arm_v2_and_package(build_dir: Path) -> Path:
     fxp_path = build_dir / "SPECTRUM.FXP"
     fxp_pack.build_fxp(elf, ex_dir / "manifest.json", fxp_path)
     insp = fxp_pack.inspect_fxp(fxp_path)
-    assert insp["crc_ok"] and insp["format_version"] == 3 and insp["target_abi"] == "0x0200"
-    print(f"      PASS: V2.0 FXP2 ABI=0x0200 verified; SPECTRUM code={insp['code_size']}B bss={insp['bss_size']}B")
+    assert insp["crc_ok"] and insp["format_version"] == 3 and insp["target_abi"] == "0x0201"
+    print(f"      PASS: V2.0 FXP2 ABI=0x0201 verified; SPECTRUM code={insp['code_size']}B bss={insp['bss_size']}B")
     return fxp_path
 
 
@@ -210,7 +210,7 @@ def main() -> int:
         build_arm_v2_and_package(build_dir)
         sim_dll, plugin_dll = build_sim_dlls(build_dir)
         run_live_tests(build_dir, sim_dll, plugin_dll)
-    print("[5/5] ALL FXP V2.0 PLATFORM VERIFICATIONS PASSED (0 errors).")
+    print("[5/5] ALL FXP V2.1-dev PLATFORM VERIFICATIONS PASSED (0 errors).")
     return 0
 
 

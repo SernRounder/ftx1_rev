@@ -16,11 +16,15 @@ from sq9pd_apply import apply_sq9pd_main_records, load_sq9pd_data
 
 BASES = {
     "de02ce415b37ca6621ed0bac2f8e7bd63d45f3022a62868598950502ed033f5c",
+    "d42f7d8614fb346906972ce95d9fc882102867f3ea5a551ea0c37d687d322410",
+    "b4b5ac4b1dca2e7ab5d78de1f3dc2d793e329730bc5635a8b6d2c298fe769417",
 }
 MAIN_CODE = 0xFFF87DC2
 MAIN_APP_LIMIT = 0xFFF88000
 C2_CODE = 0xFFF68BA0
 C2_LIMIT = 0xFFF69165
+C4_CODE = 0xFFF7C45C
+C4_LIMIT = 0xFFF7D4E4
 FT8_RAM_LIMIT = 0x3F880
 STOCK_ZERO_END = 0xFFE9B7E0
 SFL_CRC_MAGIC = bytes.fromhex("8f93c635")
@@ -167,7 +171,9 @@ def read_main(sfl, image):
     return header, records
 
 
-def pack_image(baseline, output, payload, c2_payload, edits):
+def pack_image(baseline, output, payload, c2_payload, edits, c4_payload=b""):
+    if C4_CODE + len(c4_payload) > C4_LIMIT:
+        raise ValueError("C4 payload exceeds the C4 hole")
     if not payload or MAIN_CODE + len(payload) > MAIN_APP_LIMIT:
         raise ValueError("FT8 MAIN payload exceeds the stock application erase block")
     if not c2_payload or C2_CODE + len(c2_payload) > C2_LIMIT:
@@ -178,9 +184,10 @@ def pack_image(baseline, output, payload, c2_payload, edits):
 
     changed = {address + i: pair for address, (old, new) in edits.items()
                for i, pair in enumerate(zip(old, new, strict=True))}
-    c2_end = C2_CODE + len(c2_payload)
+    caves = [("C2", C2_CODE, c2_payload, set())]
+    if c4_payload:
+        caves.append(("C4", C4_CODE, c4_payload, set()))
     seen = set()
-    c2_seen = set()
     rebuilt = []
     for kind, address, data, _ in records:
         updated = bytearray(data)
@@ -191,19 +198,21 @@ def pack_image(baseline, output, payload, c2_payload, edits):
                     raise ValueError(f"Unexpected byte at {location:#x}: got {data[location - address]:#04x}, want {old:#04x}")
                 updated[location - address] = new
                 seen.add(location)
-            for location in range(max(address, C2_CODE), min(address + len(data), c2_end)):
-                if location in changed:
-                    raise ValueError(f"Hook overlaps C2 at {location:#x}")
-                updated[location - address] = c2_payload[location - C2_CODE]
-                c2_seen.add(location)
+            for name, base, blob, covered in caves:
+                for location in range(max(address, base), min(address + len(data), base + len(blob))):
+                    if location in changed or location in covered:
+                        raise ValueError(f"Hook or duplicate S3 record overlaps {name} at {location:#x}")
+                    updated[location - address] = blob[location - base]
+                    covered.add(location)
             if address < MAIN_CODE + len(payload) and address + len(data) > MAIN_CODE:
                 raise ValueError("MAIN payload overlaps a stock flash record")
         rebuilt.append((kind, address, bytes(updated), True))
     if seen != changed.keys():
         missing = sorted(hex(a) for a in changed.keys() - seen)
         raise ValueError(f"MAIN hook address missing from baseline: {missing[0]}")
-    if len(c2_seen) != len(c2_payload):
-        raise ValueError(f"C2 bytes missed S3 coverage: {len(c2_seen)} != {len(c2_payload)}")
+    for name, base, blob, covered in caves:
+        if len(covered) != len(blob):
+            raise ValueError(f"{name} bytes missed S3 coverage: {len(covered)} != {len(blob)}")
 
     insert_at = next(i for i, record in enumerate(rebuilt) if record[1] == 0xFFFFFF00)
     _, last_address, last_data, _ = rebuilt[insert_at - 1]
@@ -229,7 +238,8 @@ def pack_image(baseline, output, payload, c2_payload, edits):
     print(
         f"{output.name}: {len(payload)}/{MAIN_APP_LIMIT - MAIN_CODE} B in MAIN flash, "
         f"{len(c2_payload)}/{C2_LIMIT - C2_CODE} B in C2, "
-        f"SHA-256 {hashlib.sha256(final).hexdigest()}"
+        + (f"{len(c4_payload)}/{C4_LIMIT - C4_CODE} B in C4, " if c4_payload else "")
+        + f"SHA-256 {hashlib.sha256(final).hexdigest()}"
     )
 
 

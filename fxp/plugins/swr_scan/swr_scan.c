@@ -19,6 +19,9 @@ enum {
     PLOT_H = GRAPH_H - 10 - 26,
     BUTTON_Y = 444,
     BUTTON_W = FXP_SCREEN_W / 6,
+    LABEL_FONT = 20,
+    LABEL_CHAR_W = 12,
+    READING_FONT = 24,
 };
 
 enum swr_phase { SWR_IDLE, SWR_STARTING, SWR_RUNNING, SWR_CLOSING };
@@ -130,20 +133,22 @@ static void draw_plot(const struct swr_app *s, struct fxp_surface *dst)
     for (unsigned i = 0; i < 5u; ++i) {
         int y = swr_y_for_x100(y_ticks[i]);
         g->line(dst, PLOT_L + 1, y, PLOT_L + PLOT_W - 2, y, (i == 1u || i == 2u) ? grid_ref : grid);
-        g->text(dst, GRAPH_X + 6, y - 6, labels[i], 14u,
-                i == 4u ? FXP_COL_RED : FXP_COL_MUTED, 0u, FXP_GFX_TRANSPARENT);
+        g->text(dst, GRAPH_X + 6, y - LABEL_FONT / 2, labels[i], LABEL_FONT,
+                FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
     }
 
     for (int i = 0; i < SWR_PTS; i += 25) {
         int x = swr_x_for_pt(i);
-        int tx = x - 28;
-        if (tx < PLOT_L) tx = PLOT_L;
-        if (tx > GRAPH_X + GRAPH_W - 68) tx = GRAPH_X + GRAPH_W - 68;
         char label[16];
         fmt_mhz(freq_for_pt(s, i), label, sizeof(label));
+        int label_w = (int)fxp_rt_strlen(label) * LABEL_CHAR_W;
+        int tx = x - label_w / 2;
+        int right = PLOT_L + PLOT_W - label_w;
+        if (tx < PLOT_L) tx = PLOT_L;
+        if (tx > right) tx = right;
         g->line(dst, x, PLOT_T + 1, x, PLOT_T + PLOT_H - 2, grid);
-        g->text(dst, tx, PLOT_T + PLOT_H + 6, label, 14u,
-                i == SWR_MID ? FXP_COL_FOCUS : FXP_COL_MUTED, 0u, FXP_GFX_TRANSPARENT);
+        g->text(dst, tx, PLOT_T + PLOT_H + 4, label, LABEL_FONT,
+                i == SWR_MID ? FXP_COL_FOCUS : FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
     }
 
     int cursor_x = swr_x_for_pt(s->cursor_idx);
@@ -192,7 +197,7 @@ static void draw(struct swr_app *s, uint32_t now)
     g->fill_rect(dst, 0, 0, FXP_SCREEN_W, FXP_SCREEN_H, FXP_COL_BG);
     g->fill_rect(dst, 0, 0, FXP_SCREEN_W, 48, FXP_COL_TOPBAR);
     g->text(dst, GRAPH_X, 12, "SWR SCANNER", 24u, FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
-    g->text(dst, 660, 16, "101 POINTS", 14u, FXP_COL_MUTED, 0u, FXP_GFX_TRANSPARENT);
+    g->text(dst, 660, 14, "101 POINTS", LABEL_FONT, FXP_COL_MUTED, 0u, FXP_GFX_TRANSPARENT);
     draw_plot(s, dst);
 
     static const char *const metrics[] = {"MIN SWR", "CURSOR FREQ", "CURSOR SWR", "SPAN / STATE"};
@@ -215,17 +220,28 @@ static void draw(struct swr_app *s, uint32_t now)
     for (int i = 0; i < 4; ++i) {
         int x = GRAPH_X + i * 192;
         g->round_card(dst, x, 334, 184, 76, 6, FXP_COL_PANEL, FXP_COL_TOPBAR, FXP_COL_BORDER, 0);
-        g->text(dst, x + 10, 345, metrics[i], 14u, FXP_COL_MUTED, 0u, FXP_GFX_TRANSPARENT);
-        g->text(dst, x + 10, 369, values[i], 16u, colors[i], 0u, FXP_GFX_TRANSPARENT);
+        g->text(dst, x + 10, 343, metrics[i], LABEL_FONT, FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
+        g->text(dst, x + 10, 368, values[i], i == 3 ? LABEL_FONT : READING_FONT,
+                colors[i], 0u, FXP_GFX_TRANSPARENT);
     }
     if (s->message)
-        g->text(dst, GRAPH_X, 421, s->message, 14u, FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
+        g->text(dst, GRAPH_X, 418, s->message, LABEL_FONT, FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
 
-    const char *buttons[] = {"BACK", sweep_active(s) ? "STOP" : "SCAN", "SPAN", "TUNE MIN", "CLEAR", "SAVE CSV"};
+    const int active = sweep_active(s);
+    const char *buttons[] = {"BACK", active ? "STOP" : "SCAN", "SPAN", "TUNE MIN", "CLEAR", "SAVE CSV"};
     g->fill_rect(dst, 0, BUTTON_Y, FXP_SCREEN_W, FXP_SCREEN_H - BUTTON_Y, FXP_COL_TOPBAR);
     for (int i = BACK; i <= SAVE_CSV; ++i) {
-        uint16_t col = i == SCAN ? (sweep_active(s) ? FXP_COL_RED : FXP_COL_ACCENT) : FXP_COL_BORDER;
-        g->pill(dst, i * BUTTON_W + 4, BUTTON_Y + 3, BUTTON_W - 8, 30, buttons[i], col, i == SCAN);
+        int x = i * BUTTON_W + 4;
+        int w = BUTTON_W - 8;
+        uint16_t border = FXP_COL_BORDER;
+        uint16_t bg = FXP_COL_PANEL_ALT;
+        if (i == SCAN) {
+            border = active ? FXP_COL_RED : FXP_COL_ACCENT;
+            bg = active ? FXP_RGB565(152, 32, 44) : FXP_RGB565(12, 84, 128);
+        }
+        int tx = x + (w - (int)fxp_rt_strlen(buttons[i]) * LABEL_CHAR_W) / 2;
+        g->round_card(dst, x, BUTTON_Y + 3, w, 30, 6, bg, bg, border, 0);
+        g->text(dst, tx, BUTTON_Y + 8, buttons[i], LABEL_FONT, FXP_COL_TEXT, 0u, FXP_GFX_TRANSPARENT);
     }
     s->k->gfx.present();
     s->last_draw_ms = now;
@@ -310,7 +326,7 @@ static void tune_min(struct swr_app *s)
 {
     uint64_t hz = s->tune_hz;
     s->tune_hz = 0u;
-    if (s->k->radio.set_freq_hz(0u, hz) == 0)
+    if (fxp_cat_set_freq_hz(s->k, 0u, hz) == 0)
         show(s, "QSY TO MIN SWR");
     else
         show(s, "TUNE FAILED");

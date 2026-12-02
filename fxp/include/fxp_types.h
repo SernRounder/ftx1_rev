@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define FXP_ABI_VERSION 0x0200u
+#define FXP_ABI_VERSION 0x0201u
 
 enum {
     FXP_SCREEN_W  = 800,
@@ -261,6 +261,20 @@ struct fxp_swr_status {
     uint64_t center_hz;
     uint16_t vswr_x100[101];
 };
+
+enum {
+    FXP_SCOPE_HDR_BYTES = 25u,
+    FXP_SCOPE_BINS      = 800u,
+};
+
+struct fxp_scope_frame {
+    uint32_t seq;                          /* monotonic RSPI2 capture sequence */
+    uint32_t capture_us;                   /* monotonic microsecond timestamp */
+    uint8_t  hdr[FXP_SCOPE_HDR_BYTES];     /* raw RSPI2 +0x00..+0x18 header */
+    uint8_t  bins[FXP_SCOPE_BINS];         /* 0..255 RF amplitude (~raw), center ~399/400 */
+    uint8_t  reserved[3];
+};
+_Static_assert(sizeof(struct fxp_scope_frame) == 836, "fxp_scope_frame size");
 
 #ifdef __cplusplus
 }

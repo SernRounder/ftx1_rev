@@ -14,8 +14,8 @@ FXP_DIR = ROOT / "fxp"
 FT8_DIR = Path(__file__).resolve().parent
 FT8_LIB = ROOT / "work/ft8_lib"
 ZIG = ROOT / "work/tools/zig-x86_64-windows-0.14.1/zig.exe"
-SDK_OUT = ROOT / "outputs/fxp-v2.0/sdk"
-OUT_FXP = ROOT / "outputs/fxp-v2.0/sd/FTX-1/PLUGINS/FT8.FXP"
+SDK_OUT = ROOT / "outputs/fxp-v2.1-dev/sdk"
+OUT_FXP = ROOT / "outputs/fxp-v2.1-dev/sd/FTX-1/PLUGINS/FT8.FXP"
 
 
 def build_ft8_v2(out_fxp: Path, bdir: Path, sdk_libs: tuple[Path, Path]) -> None:
@@ -55,18 +55,20 @@ def build_ft8_v2(out_fxp: Path, bdir: Path, sdk_libs: tuple[Path, Path]) -> None
 
     dsp_obj = bdir / "ft8_dsp.o"
     subprocess.run(
-        [*common_arm, "-O2", "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=1024", "-c", str(FT8_DIR / "ft8_dsp.c"), "-o", str(dsp_obj)],
+        [*common_arm, "-O2", "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=1024",
+         "-c", str(FT8_DIR / "ft8_dsp.c"), "-o", str(dsp_obj)],
         check=True,
     )
     objs.append(dsp_obj)
 
-    js8_obj = bdir / "js8_codec.o"
-    subprocess.run(
-        [*common_arm, "-O2", "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=4096",
-         "-c", str(FT8_DIR / "js8_codec.c"), "-o", str(js8_obj)],
-        check=True,
-    )
-    objs.append(js8_obj)
+    for source, max_frame in (("ft8_deep.c", 1024), ("js8_codec.c", 4096)):
+        obj = bdir / f"{Path(source).stem}.o"
+        subprocess.run(
+            [*common_arm, "-O2", "-Wall", "-Wextra", "-Werror", f"-Wframe-larger-than={max_frame}",
+             "-c", str(FT8_DIR / source), "-o", str(obj)],
+            check=True,
+        )
+        objs.append(obj)
 
     lib_srcs = [
         FT8_LIB / "ft8/constants.c",

@@ -1,4 +1,4 @@
-"""Build the ready-to-flash FXP v2.0 release directory under outputs/fxp-v2.0/."""
+"""Build the ready-to-flash FXP v2.1-dev release directory under outputs/fxp-v2.1-dev/."""
 
 import argparse
 import hashlib
@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FXP_DIR = Path(__file__).resolve().parent
-OUT_DIR = ROOT / "outputs/fxp-v2.0"
+OUT_DIR = ROOT / "outputs/fxp-v2.1-dev"
 
 if str(FXP_DIR) not in sys.path:
     sys.path.insert(0, str(FXP_DIR))
@@ -24,7 +24,7 @@ from plugins.ft8.build_js8_dictionary import build_js8_dictionary  # noqa: E402
 
 
 def build_static_sdk_libs(bdir: Path) -> tuple[Path, Path]:
-    """Compile standalone V2.0 static libraries libfxp_sdk_rt.a and libfxp_tlsf.a."""
+    """Compile standalone V2.1-dev static libraries libfxp_sdk_rt.a and libfxp_tlsf.a."""
     bdir.mkdir(parents=True, exist_ok=True)
     arm_cflags = [
         str(ZIG),
@@ -77,7 +77,7 @@ def build_plugin_fxp_v2(
     max_code_bytes: int | None = None,
     optimization: str = "-Oz",
 ) -> None:
-    """Compile and pack a Thumb-2 + NEON (softfp) V2.0 .FXP plugin."""
+    """Compile and pack a Thumb-2 + NEON (softfp) V2.1-dev .FXP plugin."""
     bdir.mkdir(parents=True, exist_ok=True)
     elf = bdir / f"{Path(c_name).stem}.elf"
 
@@ -150,7 +150,7 @@ def build_plugin_fxp_v2(
     _ = code_offset
     if max_code_bytes is not None and code_size + bss_size > max_code_bytes:
         raise ValueError(
-            f"{out_fxp.name}: code + BSS {code_size + bss_size} B exceeds V2.0 budget {max_code_bytes} B"
+            f"{out_fxp.name}: code + BSS {code_size + bss_size} B exceeds V2.1-dev budget {max_code_bytes} B"
         )
     print(f"[+] Packed {out_fxp.name}: code={code_size} B, bss={bss_size} B")
 
@@ -177,17 +177,22 @@ def build_aprs_v2(out_fxp: Path, build_dir: Path, sdk_libs: tuple[Path, Path]) -
 
 
 def write_readme(out_dir: Path) -> None:
-    readme = """# FXP v2.0 (Trusted Single-Plugin Exokernel)
+    readme = """# FXP v2.1-dev (Trusted Single-Plugin Exokernel)
+
+## 兼容性与 CAT 限制
+
+这是离线构建的开发测试版，尚未实机验证。MAIN V01-13、DISPLAY V01-10 和本包所有插件须成套使用。ABI 从 `0x0200` 升至 `0x0201`，不兼容旧插件；第三方插件必须用新版 SDK 重新编译，不能只改包头。
+
+插件通过 `radio.cat_cmd` 在 DISPLAY 与 MAIN 之间传递单条以 `;` 结尾的 ASCII CAT 命令。统一的是传输接口，不代表所有 CAT 操作都被开放。MAIN 拒绝未经许可的操作，尤其是直接触发发射的命令；排队成功不代表命令已执行。保持原厂地区发射限制，仅包含基于原厂频段的 MAIN 镜像。
 
 ## 架构定位
-FXP v2.0 面向单机善意单插件场景重构：DISPLAY 固件仅保留 MMU/5-FB 无损切换、原始空闲内存裸区移交、L5 真双缓冲与基础加速绘图、Seqlock 无锁时间、音频/输入环及薄封装原厂 NORTi/FatFs/电台网关；UI 框架与动态堆/栈划分完全交由插件按需自主管理。
+FXP v2.1-dev 面向单机善意单插件场景重构：DISPLAY 固件仅保留 MMU/5-FB 无损切换、原始空闲内存裸区移交、L5 真双缓冲与基础加速绘图、Seqlock 无锁时间、音频/输入环及薄封装原厂 NORTi/FatFs/电台网关；UI 框架与动态堆/栈划分完全交由插件按需自主管理。
 
 ## 文件清单
-- `FTX-1_DISPLAY_V0110.SFL`：DISPLAY V01-10 Exokernel 固件（`FXP2` v3 / ABI `0x0200`）
+- `FTX-1_DISPLAY_V0110.SFL`：DISPLAY V01-10 Exokernel 固件（`FXP2` v3 / ABI `0x0201`）
 - `FTX-1_MAIN_V0113.SFL`：MAIN V01-13 固件（TX/CW-only PA 硬件保险丝，RX 态永不误踢）
-- `FTX-1_MAIN_V0113-uv-wide-usa-mars.SFL`：基于美版扩频基线的 MAIN V01-13（二选一）
 - `sdk/libfxp_sdk_rt.a`、`sdk/libfxp_tlsf.a`：供插件按需静态链接的运行时与 TLSF 分配器
-- `sd/FTX-1/PLUGINS/SPECTRUM.FXP`：V2.0 参考插件（自建 `FXP_PRIO_BG` 后台 FFT 任务 + 16 KiB 自备栈 + L5 双缓冲直绘）
+- `sd/FTX-1/PLUGINS/SPECTRUM.FXP`：V2.1-dev 参考插件（自建 `FXP_PRIO_BG` 后台 FFT 任务 + 16 KiB 自备栈 + L5 双缓冲直绘）
 - `sd/FTX-1/PLUGINS/FT8.FXP`：FT8、FT4 和 JS8 Normal 收发插件
 - `sd/FTX-1/PLUGINS/DATA/ft8/JSC/`：JS8 压缩文本接收字典
 - `sd/FTX-1/PLUGINS/CW.FXP`：CW Skimmer 收发插件
@@ -226,7 +231,7 @@ def write_checksums(out_dir: Path, files: list[Path]) -> None:
 
 def build_release_files(out_dir: Path, build_dir: Path) -> list[Path]:
     toolchain = ROOT / "work/tools/ftx1-gnurx/selected/bin"
-    sdk_libs = build_static_sdk_libs(build_dir / "sdk_v20")
+    sdk_libs = build_static_sdk_libs(build_dir / "sdk_v21")
     sdk_rt_lib, tlsf_lib = sdk_libs
 
     sdk_out = out_dir / "sdk"
@@ -238,7 +243,6 @@ def build_release_files(out_dir: Path, build_dir: Path) -> list[Path]:
 
     disp_sfl = out_dir / "FTX-1_DISPLAY_V0110.SFL"
     main_stock_sfl = out_dir / "FTX-1_MAIN_V0113.SFL"
-    main_mars_sfl = out_dir / "FTX-1_MAIN_V0113-uv-wide-usa-mars.SFL"
     plugin_dir = out_dir / "sd/FTX-1/PLUGINS"
     spec_fxp = plugin_dir / "SPECTRUM.FXP"
     ft8_fxp = plugin_dir / "FT8.FXP"
@@ -255,34 +259,28 @@ def build_release_files(out_dir: Path, build_dir: Path) -> list[Path]:
         build_dir / "main_stock",
     )
 
-    mars_base = ROOT / "outputs/uv-wide-usa-mars/FTX-1_MAIN_V0113.SFL"
     produced = [disp_sfl, main_stock_sfl, out_rt, out_tlsf, spec_fxp, ft8_fxp, cw_fxp, sstv_fxp, swr_fxp, aprs_fxp]
-    if mars_base.exists():
-        build_main_sfl(
-            mars_base,
-            main_mars_sfl,
-            toolchain,
-            build_dir / "main_mars",
-        )
-        produced.append(main_mars_sfl)
 
     build_plugin_fxp_v2(
         FXP_DIR / "examples/spectrum_modem",
         "spectrum_modem.c",
         spec_fxp,
         sdk_libs,
-        build_dir / "fxp_v20_spectrum_modem",
+        build_dir / "fxp_v21_spectrum_modem",
     )
-    build_ft8_v2(ft8_fxp, build_dir / "fxp_v20_ft8", sdk_libs)
+    build_ft8_v2(ft8_fxp, build_dir / "fxp_v21_ft8", sdk_libs)
     produced.extend(build_js8_dictionary(plugin_dir / "DATA/ft8/JSC"))
-    build_cw_v2(cw_fxp, build_dir / "fxp_v20_cw", sdk_libs)
-    build_sstv_v2(sstv_fxp, build_dir / "fxp_v20_sstv", sdk_libs)
-    build_aprs_v2(aprs_fxp, build_dir / "fxp_v20_aprs", sdk_libs)
+    build_cw_v2(cw_fxp, build_dir / "fxp_v21_cw", sdk_libs)
+    build_sstv_v2(sstv_fxp, build_dir / "fxp_v21_sstv", sdk_libs)
+    build_aprs_v2(aprs_fxp, build_dir / "fxp_v21_aprs", sdk_libs)
     build_plugin_fxp_v2(
         FXP_DIR / "plugins/swr_scan", "swr_scan.c", swr_fxp,
-        sdk_libs, build_dir / "fxp_v20_swr_scan",
+        sdk_libs, build_dir / "fxp_v21_swr_scan",
     )
 
+    for plugin in (spec_fxp, ft8_fxp, cw_fxp, sstv_fxp, swr_fxp, aprs_fxp):
+        if struct.unpack_from("<IHH", plugin.read_bytes()) != (0x32505846, 3, 0x0201):
+            raise ValueError(f"{plugin.name}: expected FXP2 format 3 / ABI 0x0201")
     write_readme(out_dir)
     produced.append(out_dir / "README.md")
     write_checksums(out_dir, produced)
@@ -297,7 +295,7 @@ def build_release(out_dir: Path, build_dir: Path) -> None:
             destination = out_dir / source.relative_to(stage_dir)
             destination.parent.mkdir(parents=True, exist_ok=True)
             source.replace(destination)
-    print(f"[+] FXP v2.0 release ready in {out_dir}")
+    print(f"[+] FXP v2.1-dev release ready in {out_dir}")
 
 
 def main() -> None:
@@ -307,9 +305,9 @@ def main() -> None:
     parser.add_argument("--build-dir", type=Path, default=ROOT / "work/fxp_build")
     args = parser.parse_args()
     if args.aprs_only:
-        out = args.out_dir or ROOT / "outputs/fxp-v2.0-aprs"
-        sdk_libs = build_static_sdk_libs(args.build_dir / "aprs_sdk_v20")
-        build_aprs_v2(out / "sd/FTX-1/PLUGINS/APRS.FXP", args.build_dir / "fxp_v20_aprs", sdk_libs)
+        out = args.out_dir or ROOT / "outputs/fxp-v2.1-dev-aprs"
+        sdk_libs = build_static_sdk_libs(args.build_dir / "aprs_sdk_v21")
+        build_aprs_v2(out / "sd/FTX-1/PLUGINS/APRS.FXP", args.build_dir / "fxp_v21_aprs", sdk_libs)
     else:
         build_release(args.out_dir or OUT_DIR, args.build_dir)
 

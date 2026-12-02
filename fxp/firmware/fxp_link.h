@@ -14,25 +14,33 @@ enum {
     FXP_OP_TX_STOP           = 0x00u,
     FXP_OP_TX_START          = 0x01u,
     FXP_OP_MODE_CTRL         = 0x02u, /* arg3: 0=exit, 1=enter, 2=heartbeat */
-    FXP_OP_SET_FREQ          = 0x03u,
     FXP_OP_SWR_CTRL          = 0x05u,
     FXP_OP_BEEP              = 0x06u,
     FXP_OP_TX_RENEW          = 0x07u, /* Refresh TX lease ticks without re-keying */
-    FXP_OP_CW_CTRL           = 0x0bu, /* Hardware CW buffer: TEXT_CHUNK=2, TEXT_FLUSH=3, ABORT=4 */
 
-    /* Unified 6-byte ASCII CAT setter opcodes (0x10..0x15):
-     * pkt[3..8] carries up to 6 ASCII CAT chars; MAIN appends ";\0". */
-    FXP_OP_SET_MODE          = 0x10u, /* "MD0X;\0" / "MD1X;\0" */
-    FXP_OP_SET_FILTER        = 0x11u, /* "SH00xx" ("01".."23") */
-    FXP_OP_SET_TX_POWER      = 0x12u, /* "PC1xxx" / "PC2xxx" */
-    FXP_OP_SET_SPLIT         = 0x13u, /* "FT1;\0\0" / "FT0;\0\0" */
-    FXP_OP_CW_WPM            = 0x14u, /* "KS0xx;" */
-    FXP_OP_CW_KEY            = 0x15u, /* "TX1;\0\0" / "TX0;\0\0" */
+    /* Unified ASCII CAT RPC (all 105 stock primary CAT commands incl. EX menus).
+     * DISPLAY -> MAIN: FXP_OP_CAT_REQ carries up to 5 ASCII bytes in pkt[4..8];
+     * pkt[3] = flags | seq. MAIN -> DISPLAY replies on the stock 35-byte 0x43
+     * slot (payload 33 + checksum) identified by a 2-byte magic. */
+    FXP_OP_CAT_REQ           = 0x10u,
+    FXP_CAT_FLAG_FIRST       = 0x80u, /* pkt[3]: first chunk of a new command */
+    FXP_CAT_FLAG_EXEC        = 0x40u, /* pkt[3]: final chunk, execute now */
+    FXP_CAT_FLAG_WANT_RESP   = 0x20u, /* pkt[3]: reply with a 0x43 response */
+    FXP_CAT_SEQ_MASK         = 0x1Fu, /* pkt[3] bits[4:0]: 0..30, 31 = P0 abort */
+    FXP_CAT_SEQ_ABORT        = 0x1Fu, /* Reserved P0 sequence for "KY00;" / "TX0;" */
+    FXP_CAT_CHUNK_BYTES      = 5u,
+    FXP_CAT_MAX_REQ          = 55u,   /* Max ASCII request length incl. ';' */
 
-    /* FXP_OP_CW_CTRL arg3 sub-operations */
-    FXP_CW_SUB_TEXT_CHUNK    = 2u,    /* 1..4 ASCII chars in pkt[4..7], zero-padded */
-    FXP_CW_SUB_TEXT_FLUSH    = 3u,    /* send KM1..; + KY61; */
-    FXP_CW_SUB_ABORT         = 4u,    /* send KY00; + TX0; */
+    /* MAIN -> DISPLAY CAT response frame (0x43, total 35 bytes) */
+    FXP_CAT_RESP_CMD         = 0x43u,
+    FXP_CAT_RESP_BYTES       = 35u,   /* opcode(1) + payload(33) + checksum(1) */
+    FXP_CAT_RESP_MAGIC0      = 0xF8u,
+    FXP_CAT_RESP_MAGIC1      = 0xCAu,
+    FXP_CAT_RESP_CHUNK_MAX   = 29u,   /* ASCII bytes per response frame */
+    FXP_CAT_MAX_RESP         = 60u,   /* Max ASCII response buffered on MAIN */
+    FXP_CAT_RFLAG_ERR        = 0x80u,
+    FXP_CAT_RFLAG_MORE       = 0x40u,
+    FXP_CAT_RLEN_MASK        = 0x3Fu,
 
     FXP_LINK_LEASE_OFFSET    = 8u,
     FXP_LINK_MAX_LEASE_S     = 180u,
@@ -45,8 +53,11 @@ enum {
     FXP_LINK_MODE_FLAGS_OFFSET = 33u,
 
     /* Byte 32 telemetry multiplex encoding:
-     *   bit 7 == 0: TX power (0..100, Field 0..10W in 0.1W steps or SPA-1 watts)
-     *   bit 7 == 1: telemetry channel bits[6:5], 5-bit scaled value bits[4:0] (0..31) */
+     *   0..100     : TX power setting (Field 0..10W in 0.1W steps or SPA-1 watts)
+     *   101..126   : Live TX PO meter (26 levels -> 0..255 fallback when stock meter != PO)
+     *   bit 7 == 1 : telemetry channel bits[6:5], 5-bit scaled value bits[4:0] (0..31) */
+    FXP_TELEM_PO_BASE        = 101u,
+    FXP_TELEM_PO_MAX         = 126u,
     FXP_TELEM_EXT_BIT        = 0x80u,
     FXP_TELEM_CH_SHIFT       = 5u,
     FXP_TELEM_CH_MASK        = 0x03u,

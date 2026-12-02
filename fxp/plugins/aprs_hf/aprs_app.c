@@ -100,9 +100,9 @@ void aprs_set_preset(struct aprs_app *s, unsigned preset)
         return;
     }
     uint32_t hz = preset ? 10151000u : 10147600u;
-    if (s->k->radio.set_freq_hz(0, hz) ||
-        s->k->radio.set_mode(0, preset ? FXP_MODE_LSB : FXP_MODE_USB) ||
-        s->k->radio.set_filter_hz(2700u)) {
+    if (fxp_cat_set_freq_hz(s->k, 0, hz) ||
+        fxp_cat_set_mode(s->k, 0, preset ? FXP_MODE_LSB : FXP_MODE_USB) ||
+        fxp_cat_set_filter_hz(s->k, 2700u)) {
         aprs_status(s, "Tuning request failed");
         return;
     }

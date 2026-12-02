@@ -5,6 +5,23 @@ struct cw_app *S = NULL;
 
 static const uint8_t TX_WPM_PRESETS[6] = { 12u, 15u, 18u, 20u, 24u, 28u };
 
+static const struct {
+    uint8_t     ss_code;
+    uint32_t    span_hz;
+    const char *lbl;
+} RF_SPANS[CW_RF_SPAN_COUNT] = {
+    { 2u,   5000u, "5k"   },
+    { 3u,  10000u, "10k"  },
+    { 4u,  20000u, "20k"  },
+    { 5u,  50000u, "50k"  },
+    { 6u, 100000u, "100k" },
+};
+
+static const uint16_t CW_SH_TABLE[22] = {
+    500u, 50u, 100u, 150u, 200u, 250u, 300u, 350u, 400u, 450u, 500u,
+    600u, 800u, 1200u, 1400u, 1700u, 2000u, 2400u, 3000u, 3200u, 3500u, 4000u
+};
+
 #define M_ENC(len, pat) ((uint16_t)(((len) << 8) | (pat)))
 static const struct {
     char     ch;
@@ -61,6 +78,9 @@ static void init_default_cfg(struct cw_config *c)
     c->tx_wpm_idx = 3u; /* 20 WPM */
     c->tx_follow_ch = 0u;
     c->gain_mode = 0u;
+    c->view_mode = CW_VIEW_DUAL;
+    c->rf_span_idx = 1u; /* 10 kHz */
+    c->rf_snap = 1u;
 }
 
 static __attribute__((noinline)) int cw_cfg_load(struct cw_config *cfg)
@@ -86,6 +106,11 @@ static __attribute__((noinline)) int cw_cfg_load(struct cw_config *cfg)
     if (cfg->tx_wpm_idx >= 6u)
         cfg->tx_wpm_idx = 3u;
     cfg->gain_mode &= 3u;
+    if (cfg->view_mode >= CW_VIEW_COUNT)
+        cfg->view_mode = CW_VIEW_DUAL;
+    if (cfg->rf_span_idx >= CW_RF_SPAN_COUNT)
+        cfg->rf_span_idx = 1u;
+    cfg->rf_snap = cfg->rf_snap ? 1u : 0u;
     cfg->tx_text[TX_MAX_CHARS] = '\0';
     return 0;
 }
@@ -253,6 +278,228 @@ uint32_t cw_app_current_tx_wpm(void)
     if (!S)
         return 20u;
     return TX_WPM_PRESETS[S->cfg.tx_wpm_idx % 6u];
+}
+
+uint32_t cw_app_rf_span_hz(uint8_t span_idx)
+{
+    if (span_idx >= CW_RF_SPAN_COUNT)
+        span_idx = 1u;
+    return RF_SPANS[span_idx].span_hz;
+}
+
+const char *cw_app_rf_span_label(uint8_t span_idx)
+{
+    if (span_idx >= CW_RF_SPAN_COUNT)
+        span_idx = 1u;
+    return RF_SPANS[span_idx].lbl;
+}
+
+static void cw_rf_clear_locked(void)
+{
+    if (S->rf_wf_ring)
+        fxp_rt_memset(S->rf_wf_ring, 0, (size_t)RF_WF_W * WF_H);
+    fxp_rt_memset(S->rf_spec_live, 0, sizeof(S->rf_spec_live));
+    S->rf_wf_head = 0u;
+}
+
+static void cw_rf_shift_vfo_locked(uint64_t new_vfo_hz)
+{
+    if (!S->rf_wf_ring || !S->rf_last_vfo_hz || new_vfo_hz == S->rf_last_vfo_hz) {
+        S->rf_last_vfo_hz = new_vfo_hz;
+        return;
+    }
+    int64_t df = (int64_t)new_vfo_hz - (int64_t)S->rf_last_vfo_hz;
+    uint32_t span = cw_app_rf_span_hz(S->rf_span_idx);
+    S->rf_last_vfo_hz = new_vfo_hz;
+    if (df >= (int64_t)(span / 2u) || df <= -(int64_t)(span / 2u)) {
+        cw_rf_clear_locked();
+        return;
+    }
+    int64_t num = df * (int64_t)(WF_H - 1);
+    int dy = (int)((num >= 0 ? (num + (int64_t)span / 2) : (num - (int64_t)span / 2)) / (int64_t)span);
+    if (dy == 0)
+        return;
+    if (dy >= WF_H || dy <= -WF_H) {
+        cw_rf_clear_locked();
+        return;
+    }
+    for (int col = 0; col < RF_WF_W; ++col) {
+        uint8_t *c = S->rf_wf_ring + (size_t)col * WF_H;
+        if (dy > 0) {
+            for (int r = WF_H - 1; r >= dy; --r)
+                c[r] = c[r - dy];
+            for (int r = 0; r < dy; ++r)
+                c[r] = 0u;
+        } else {
+            int s = -dy;
+            for (int r = 0; r < WF_H - s; ++r)
+                c[r] = c[r + s];
+            for (int r = WF_H - s; r < WF_H; ++r)
+                c[r] = 0u;
+        }
+    }
+    if (dy > 0) {
+        for (int r = WF_H - 1; r >= dy; --r)
+            S->rf_spec_live[r] = S->rf_spec_live[r - dy];
+        for (int r = 0; r < dy; ++r)
+            S->rf_spec_live[r] = 0u;
+    } else {
+        int s = -dy;
+        for (int r = 0; r < WF_H - s; ++r)
+            S->rf_spec_live[r] = S->rf_spec_live[r + s];
+        for (int r = WF_H - s; r < WF_H; ++r)
+            S->rf_spec_live[r] = 0u;
+    }
+}
+
+static void cw_send_scope_span_cat(uint8_t span_idx)
+{
+    if (!K || span_idx >= CW_RF_SPAN_COUNT)
+        return;
+    char cmd[12];
+    cmd[0] = 'S'; cmd[1] = 'S'; cmd[2] = '0'; cmd[3] = '5';
+    cmd[4] = (char)('0' + RF_SPANS[span_idx].ss_code);
+    cmd[5] = '0'; cmd[6] = '0'; cmd[7] = '0'; cmd[8] = '0';
+    cmd[9] = ';'; cmd[10] = '\0';
+    K->radio.cat_cmd(cmd, NULL, 0u, 0u);
+}
+
+static void cw_send_scope_center_cat(void)
+{
+    if (!K)
+        return;
+    /* SS0640000; => W/F CENTER (NORMAL) so current VFO stays centered */
+    K->radio.cat_cmd("SS0640000;", NULL, 0u, 0u);
+}
+
+void cw_app_set_view_mode(uint8_t mode)
+{
+    if (!S)
+        return;
+    if (!S->has_scope || mode >= CW_VIEW_COUNT)
+        mode = CW_VIEW_DUAL;
+    if (S->view_mode == mode)
+        return;
+    S->view_mode = mode;
+    S->cfg.view_mode = mode;
+    if (S->has_scope) {
+        cw_send_scope_center_cat();
+        cw_send_scope_span_cat(S->rf_span_idx);
+    }
+    S->ui_dirty = 1u;
+}
+
+void cw_app_cycle_view_mode(void)
+{
+    if (!S)
+        return;
+    if (!S->has_scope) {
+        cw_app_toast("AF ONLY (NO SCOPE)", 1000u);
+        return;
+    }
+    uint8_t next = (uint8_t)((S->view_mode + 1u) % CW_VIEW_COUNT);
+    cw_app_set_view_mode(next);
+    static const char *const VN[CW_VIEW_COUNT] = { "VIEW: DUAL RF+AF", "VIEW: RF SCOPE" };
+    cw_app_toast(VN[next], 1000u);
+}
+
+void cw_app_set_rf_span_idx(uint8_t idx, int show_toast)
+{
+    if (!S)
+        return;
+    if (idx >= CW_RF_SPAN_COUNT)
+        idx = (uint8_t)(CW_RF_SPAN_COUNT - 1u);
+    S->rf_span_idx = idx;
+    S->cfg.rf_span_idx = idx;
+    if (S->state_sem > 0)
+        K->rtos.sem_wait(S->state_sem, FXP_WAIT_FOREVER);
+    cw_rf_clear_locked();
+    if (S->state_sem > 0)
+        K->rtos.sem_signal(S->state_sem);
+    cw_send_scope_span_cat(idx);
+    if (show_toast) {
+        char msg[28];
+        fxp_rt_snprintf(msg, sizeof(msg), "RF SPAN %sHz", RF_SPANS[idx].lbl);
+        cw_app_toast(msg, 1000u);
+    }
+    S->ui_dirty = 1u;
+}
+
+void cw_app_toggle_rf_snap(void)
+{
+    if (!S)
+        return;
+    S->rf_snap = S->rf_snap ? 0u : 1u;
+    S->cfg.rf_snap = S->rf_snap;
+    cw_app_toast(S->rf_snap ? "PEAK SNAP ON" : "PEAK SNAP OFF", 900u);
+    S->ui_dirty = 1u;
+}
+
+void cw_app_rf_qsy_at_row(int row)
+{
+    if (!K || !S || __atomic_load_n(&S->tx_state, __ATOMIC_ACQUIRE) != CW_TX_IDLE)
+        return;
+    if (row < 0) row = 0;
+    if (row >= WF_H) row = WF_H - 1;
+
+    if (S->rf_snap) {
+        if (S->state_sem > 0)
+            K->rtos.sem_wait(S->state_sem, FXP_WAIT_FOREVER);
+        int lo = row - 6;
+        int hi = row + 6;
+        if (lo < 0) lo = 0;
+        if (hi >= WF_H) hi = WF_H - 1;
+        int best_r = row;
+        uint8_t best_v = S->rf_spec_live[row];
+        uint8_t min_v = best_v;
+        for (int r = lo; r <= hi; ++r) {
+            uint8_t v = S->rf_spec_live[r];
+            if (v > best_v) {
+                best_v = v;
+                best_r = r;
+            }
+            if (v < min_v)
+                min_v = v;
+        }
+        if (S->state_sem > 0)
+            K->rtos.sem_signal(S->state_sem);
+        if ((int)best_v >= (int)min_v + 24)
+            row = best_r;
+    }
+
+    uint32_t span = cw_app_rf_span_hz(S->rf_span_idx);
+    int64_t df = ((int64_t)(WF_H - 1 - 2 * row) * (int64_t)span) / (2 * (WF_H - 1));
+
+    struct fxp_radio_state rs;
+    K->radio.get_state(&rs);
+    uint64_t cur = rs.active_vfo ? rs.vfo_b_hz : rs.vfo_a_hz;
+    int64_t pitch = (int64_t)(rs.cw_pitch_hz ? rs.cw_pitch_hz : 700u);
+    int64_t target = (int64_t)cur + df;
+    if (rs.mode == FXP_MODE_USB || rs.mode == FXP_MODE_DATA_U)
+        target -= pitch;
+    else if (rs.mode == FXP_MODE_LSB || rs.mode == FXP_MODE_DATA_L)
+        target += pitch;
+
+    int64_t step = (span <= 10000u) ? 10 : (span <= 50000u ? 50 : 100);
+    target = ((target + step / 2) / step) * step;
+    if (target < 30000ll)
+        target = 30000ll;
+
+    if (fxp_cat_set_freq_hz(K, rs.active_vfo, (uint64_t)target) == 0) {
+        S->last_vfo_hz = (uint64_t)target;
+        if (S->state_sem > 0)
+            K->rtos.sem_wait(S->state_sem, FXP_WAIT_FOREVER);
+        cw_rf_shift_vfo_locked((uint64_t)target);
+        if (S->state_sem > 0)
+            K->rtos.sem_signal(S->state_sem);
+        cw_app_request_discontinuity();
+        uint32_t mhz = (uint32_t)((uint64_t)target / 1000000ull);
+        uint32_t khz = (uint32_t)(((uint64_t)target / 1000ull) % 1000ull);
+        uint32_t hz10 = (uint32_t)(((uint64_t)target % 1000ull) / 10ull);
+        char msg[28];
+        fxp_rt_snprintf(msg, sizeof(msg), "QSY %u.%03u.%02u", (unsigned)mhz, (unsigned)khz, (unsigned)hz10);
+        cw_app_toast(msg, 1200u);
+    }
 }
 
 void cw_app_set_macro_cq(void)
@@ -480,7 +727,7 @@ void cw_app_handle_send(void)
     S->tx_total_samples = total;
 
     if (rs.mode == FXP_MODE_CW_U || rs.mode == FXP_MODE_CW_L) {
-        if (K->radio.cw_send_text(S->tx_send_buf, (uint8_t)wpm) != 0) {
+        if (fxp_cat_cw_send_text(K, S->tx_send_buf, (uint8_t)wpm) != 0) {
             cw_app_toast("CW BUSY", 1200u);
             return;
         }
@@ -491,6 +738,7 @@ void cw_app_handle_send(void)
 #endif
         S->hw_cw_ever_used = 1u;
         S->tx_wait_until_ms = now + (total >> 4) + 350u;
+        S->focus_id = CW_FOC_SK_SEND;
         __atomic_store_n(&S->tx_state, CW_TX_HW_CW, __ATOMIC_RELEASE);
         cw_app_toast("HW CW TX", 1000u);
         return;
@@ -524,6 +772,7 @@ void cw_app_handle_send(void)
         cw_app_toast("TX DENIED", 1200u);
         return;
     }
+    S->focus_id = CW_FOC_SK_SEND;
     __atomic_store_n(&S->tx_state, CW_TX_STREAM, __ATOMIC_RELEASE);
     if (S->aud_flg > 0)
         K->rtos.flg_set(S->aud_flg, CW_AUD_FLG_TX);
@@ -561,8 +810,10 @@ static void cw_app_service_tx(uint32_t now_ms)
     if (st == CW_TX_STREAM || st == CW_TX_DRAINING) {
         int tst = K->audio.tx_state();
         if (tst == FXP_TX_STATE_FAULT) {
+            struct fxp_radio_state rs;
+            K->radio.get_state(&rs);
             K->audio.tx_abort();
-            finish_tx_cleanup("TX FAULT");
+            finish_tx_cleanup(rs.swr_x100 >= 300u ? "TX FAULT: SWR" : "TX FAULT");
             return;
         }
         if (st == CW_TX_DRAINING) {
@@ -883,9 +1134,125 @@ static void process_decode_step(void)
     }
 }
 
+static void cw_rf_push_frame_locked(const struct fxp_scope_frame *fr)
+{
+    if (!S->rf_wf_ring || !fr)
+        return;
+    uint8_t *col = S->rf_wf_ring + (size_t)S->rf_wf_head * WF_H;
+    uint32_t sum = 0u;
+    uint8_t raw_max = 0u;
+    for (int row = 0; row < WF_H; ++row) {
+        int b0 = ((WF_H - 1 - row) * (int)FXP_SCOPE_BINS) / WF_H;
+        int b1 = ((WF_H - row) * (int)FXP_SCOPE_BINS) / WF_H;
+        if (b1 <= b0) b1 = b0 + 1;
+        if (b1 > (int)FXP_SCOPE_BINS) b1 = (int)FXP_SCOPE_BINS;
+        uint8_t mx = 0u;
+        for (int b = b0; b < b1; ++b) {
+            uint8_t v = fr->bins[b];
+            if (v > mx) mx = v;
+        }
+        col[row] = mx;
+        sum += mx;
+        if (mx > raw_max) raw_max = mx;
+    }
+    if (raw_max == 0u) {
+        for (int row = 0; row < WF_H; ++row)
+            S->rf_spec_live[row] = (uint8_t)(((int)S->rf_spec_live[row] * 55) / 100);
+        S->rf_wf_head = (S->rf_wf_head + 1u) % RF_WF_W;
+        return;
+    }
+    static const int gain_off[4] = { 0, -18, -36, 18 };
+    int fl = (int)(sum / (uint32_t)WF_H) - 10 + gain_off[S->gain_mode & 3u];
+    if (fl < 0) fl = 0;
+    for (int row = 0; row < WF_H; ++row) {
+        int v = ((int)col[row] - fl) * 3 / 2;
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        col[row] = (uint8_t)v;
+        S->rf_spec_live[row] = (uint8_t)(((int)S->rf_spec_live[row] * 55 + v * 45) / 100);
+    }
+    S->rf_wf_head = (S->rf_wf_head + 1u) % RF_WF_W;
+}
+
+static void cw_pump_scope(void)
+{
+    if (!K || !S || !S->has_scope)
+        return;
+    struct fxp_radio_state rs;
+    K->radio.get_state(&rs);
+    uint64_t vfo = rs.active_vfo ? rs.vfo_b_hz : rs.vfo_a_hz;
+    if (vfo != S->rf_last_vfo_hz) {
+        if (S->state_sem > 0)
+            K->rtos.sem_wait(S->state_sem, FXP_WAIT_FOREVER);
+        cw_rf_shift_vfo_locked(vfo);
+        if (S->state_sem > 0)
+            K->rtos.sem_signal(S->state_sem);
+        S->ui_dirty = 1u;
+    }
+
+    int got_any = 0;
+    while (K->scope.rx_read(&S->scope_tmp) > 0) {
+        if (__atomic_load_n(&S->hold, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&S->tx_state, __ATOMIC_ACQUIRE) != CW_TX_IDLE)
+            continue;
+        if (S->state_sem > 0)
+            K->rtos.sem_wait(S->state_sem, FXP_WAIT_FOREVER);
+        cw_rf_push_frame_locked(&S->scope_tmp);
+        if (S->state_sem > 0)
+            K->rtos.sem_signal(S->state_sem);
+        __atomic_fetch_add(&S->rf_frames, 1u, __ATOMIC_RELEASE);
+        got_any = 1;
+    }
+    if (got_any)
+        S->ui_dirty = 1u;
+}
+
+static void cw_cat_init_sync(void)
+{
+    if (!K || !S || S->cat_init_done)
+        return;
+    S->cat_init_done = 1u;
+
+    char resp[32];
+    int got_span = 0, got_mode = 0;
+    if (K->radio.cat_cmd("SS05;", resp, sizeof(resp), 80u) >= 5 &&
+        resp[0] == 'S' && resp[1] == 'S' && resp[2] == '0' && resp[3] == '5' &&
+        resp[4] >= '0' && resp[4] <= '9') {
+        S->orig_scope_span = (uint8_t)(resp[4] - '0');
+        got_span = 1;
+    }
+    if (K->radio.cat_cmd("SS06;", resp, sizeof(resp), 80u) >= 5 &&
+        resp[0] == 'S' && resp[1] == 'S' && resp[2] == '0' && resp[3] == '6' &&
+        ((resp[4] >= '0' && resp[4] <= '9') || (resp[4] >= 'A' && resp[4] <= 'B'))) {
+        S->orig_scope_mode = (uint8_t)resp[4];
+        got_mode = 1;
+    }
+    if (got_span && got_mode)
+        S->orig_scope_valid = 1u;
+
+    if (K->radio.cat_cmd("SH0;", resp, sizeof(resp), 80u) >= 6 &&
+        resp[0] == 'S' && resp[1] == 'H' && resp[2] == '0' && resp[3] == '0' &&
+        resp[4] >= '0' && resp[4] <= '9' && resp[5] >= '0' && resp[5] <= '9') {
+        uint32_t idx = (uint32_t)((resp[4] - '0') * 10 + (resp[5] - '0'));
+        struct fxp_radio_state rs;
+        K->radio.get_state(&rs);
+        if ((rs.mode == FXP_MODE_CW_L || rs.mode == FXP_MODE_CW_U) && idx < 22u)
+            S->filter_hz = CW_SH_TABLE[idx];
+        else if (idx >= 1u && idx <= 23u)
+            S->filter_hz = (uint16_t)(idx * 150u);
+        S->ui_dirty = 1u;
+    }
+
+    if (S->has_scope) {
+        cw_send_scope_center_cat();
+        cw_send_scope_span_cat(S->rf_span_idx);
+    }
+}
+
 static void cw_decode_task(void *arg)
 {
     (void)arg;
+    cw_cat_init_sync();
     while (!__atomic_load_n(&S->stop_req, __ATOMIC_ACQUIRE)) {
         uint32_t ptn = 0u;
         K->rtos.flg_wait(S->dec_flg, CW_DEC_FLG_DATA | CW_DEC_FLG_RESET | CW_DEC_FLG_STOP,
@@ -921,8 +1288,13 @@ void cw_app_handle_qsy(void)
     int64_t nxt = (int64_t)cur + (lower ? -delta : delta);
     if (nxt < 30000ll)
         nxt = 30000ll;
-    if (K->radio.set_freq_hz(rs.active_vfo, (uint64_t)nxt) == 0) {
+    if (fxp_cat_set_freq_hz(K, rs.active_vfo, (uint64_t)nxt) == 0) {
         S->last_vfo_hz = (uint64_t)nxt;
+        if (S->state_sem > 0)
+            K->rtos.sem_wait(S->state_sem, FXP_WAIT_FOREVER);
+        cw_rf_shift_vfo_locked((uint64_t)nxt);
+        if (S->state_sem > 0)
+            K->rtos.sem_signal(S->state_sem);
         cw_app_request_discontinuity();
         char msg[28];
         fxp_rt_snprintf(msg, sizeof(msg), "QSY %ukHz", (unsigned)((uint64_t)nxt / 1000ull));
@@ -1004,17 +1376,13 @@ static __attribute__((noinline)) void process_input_events(void)
                 } else {
                     S->running = 0u;
                 }
-            } else if (ev.code == FXP_KEY_FUNC) {
-                cw_app_handle_send();
+            } else if (ev.code == FXP_KEY_SUB_DIAL) {
+                cw_ui_focus_activate();
             }
         } else if (ev.type == FXP_IN_DIAL) {
-            /* MAIN, VOL, SQL are passed through to stock radio; ignore them here */
-            if (ev.code == FXP_DIAL_FUNC || ev.code == FXP_DIAL_SUB) {
-                int next = (int)S->selected_slot + (ev.delta > 0 ? 1 : -1);
-                while (next < 0) next += MAX_SLOTS;
-                S->selected_slot = (uint8_t)(next % MAX_SLOTS);
-                S->ui_dirty = 1u;
-            }
+            /* MAIN, VOL, SQL are passed through to stock radio; SUB dial selects focus */
+            if (ev.code == FXP_DIAL_SUB)
+                cw_ui_focus_step(ev.delta > 0 ? 1 : -1);
         } else if (ev.type == FXP_IN_TOUCH) {
             cw_ui_handle_touch(ev.action, (int)ev.x, (int)ev.y);
         }
@@ -1066,15 +1434,17 @@ static int cw_main(const struct fxp_v2_ctx *k)
 
     S->sk = (struct cw_skimmer *)cw_mem_alloc_bulk(sizeof(struct cw_skimmer), 16u);
     S->wf_ring = (uint8_t *)cw_mem_alloc_bulk((size_t)WF_W * WF_BINS, 32u);
+    S->rf_wf_ring = (uint8_t *)cw_mem_alloc_bulk((size_t)RF_WF_W * WF_H, 32u);
     S->rx_ring = (int16_t *)cw_mem_alloc_bulk((size_t)CW_RX_RING_CAP * sizeof(int16_t), 32u);
     void *aud_stack = cw_mem_alloc_fast(CW_AUD_STACK_BYTES, 16u);
     void *dec_stack = cw_mem_alloc_bulk(CW_DEC_STACK_BYTES, 16u);
-    if (!S->sk || !S->wf_ring || !S->rx_ring || !aud_stack || !dec_stack) {
+    if (!S->sk || !S->wf_ring || !S->rf_wf_ring || !S->rx_ring || !aud_stack || !dec_stack) {
         S = NULL;
         K = NULL;
         return -1;
     }
     fxp_rt_memset(S->wf_ring, 0, (size_t)WF_W * WF_BINS);
+    fxp_rt_memset(S->rf_wf_ring, 0, (size_t)RF_WF_W * WF_H);
     fxp_rt_memset(S->rx_ring, 0, (size_t)CW_RX_RING_CAP * sizeof(int16_t));
 
     S->aud_flg = k->rtos.flg_create();
@@ -1088,12 +1458,19 @@ static int cw_main(const struct fxp_v2_ctx *k)
     if (cw_cfg_load(&S->cfg) != 0 || S->cfg.magic != CW_APP_MAGIC)
         init_default_cfg(&S->cfg);
     S->gain_mode = S->cfg.gain_mode & 3u;
+    S->has_scope = fxp_has_scope(k) ? 1u : 0u;
+    S->view_mode = (S->has_scope && S->cfg.view_mode < CW_VIEW_COUNT) ? S->cfg.view_mode : CW_VIEW_DUAL;
+    S->rf_span_idx = S->cfg.rf_span_idx < CW_RF_SPAN_COUNT ? S->cfg.rf_span_idx : 1u;
+    S->rf_snap = S->cfg.rf_snap ? 1u : 0u;
+    S->focus_id = CW_FOC_SK_SEND;
 
     struct fxp_radio_state rs;
     k->radio.get_state(&rs);
     S->last_vfo_hz = rs.active_vfo ? rs.vfo_b_hz : rs.vfo_a_hz;
+    S->rf_last_vfo_hz = S->last_vfo_hz;
     S->last_mode = rs.mode;
     S->last_pitch_hz = rs.cw_pitch_hz ? rs.cw_pitch_hz : 700u;
+    S->filter_hz = rs.filter_hz ? rs.filter_hz : 500u;
     if (S->cfg.tx_tone_hz < 300u || S->cfg.tx_tone_hz > 2700u)
         S->cfg.tx_tone_hz = S->last_pitch_hz;
     if (!S->cfg.tx_text[0])
@@ -1110,6 +1487,8 @@ static int cw_main(const struct fxp_v2_ctx *k)
     S->aud_task = k->rtos.task_create(cw_audio_task, S, aud_stack, CW_AUD_STACK_BYTES, FXP_PRIO_AUDIO, "cw-aud");
     S->dec_task = k->rtos.task_create(cw_decode_task, S, dec_stack, CW_DEC_STACK_BYTES, FXP_PRIO_BG, "cw-dec");
     k->audio.rx_enable(1, S->aud_flg, CW_AUD_FLG_RX);
+    if (S->has_scope)
+        k->scope.rx_enable(1, 0, 0u);
 
     S->running = 1u;
     S->ui_dirty = 1u;
@@ -1121,8 +1500,12 @@ static int cw_main(const struct fxp_v2_ctx *k)
         k->pump();
         if (S->aud_task < 0)
             pump_audio_rx_and_tx();
-        if (S->dec_task < 0)
+        if (S->dec_task < 0) {
+            if (!S->cat_init_done)
+                cw_cat_init_sync();
             process_decode_step();
+        }
+        cw_pump_scope();
 
         process_input_events();
 
@@ -1146,8 +1529,22 @@ static int cw_main(const struct fxp_v2_ctx *k)
 
     /* Clean self-teardown: leave zero active TX/RX/tasks behind */
     k->audio.rx_enable(0, 0, 0u);
+    if (S->has_scope)
+        k->scope.rx_enable(0, 0, 0u);
+    if (S->orig_scope_valid) {
+        char cmd[12];
+        cmd[0] = 'S'; cmd[1] = 'S'; cmd[2] = '0'; cmd[3] = '5';
+        cmd[4] = (char)('0' + (S->orig_scope_span % 10u));
+        cmd[5] = '0'; cmd[6] = '0'; cmd[7] = '0'; cmd[8] = '0';
+        cmd[9] = ';'; cmd[10] = '\0';
+        k->radio.cat_cmd(cmd, NULL, 0u, 0u);
+        cmd[3] = '6';
+        cmd[4] = (char)S->orig_scope_mode;
+        k->radio.cat_cmd(cmd, NULL, 0u, 0u);
+    }
     uint8_t cur_tx = __atomic_load_n(&S->tx_state, __ATOMIC_ACQUIRE);
-    if (cur_tx == CW_TX_STREAM || cur_tx == CW_TX_DRAINING)
+    if (cur_tx == CW_TX_STREAM || cur_tx == CW_TX_DRAINING ||
+        k->audio.tx_state() != FXP_TX_STATE_IDLE)
         k->audio.tx_abort();
     if (cur_tx == CW_TX_HW_CW || S->hw_cw_ever_used) {
         k->radio.cw_abort();
@@ -1173,6 +1570,9 @@ static int cw_main(const struct fxp_v2_ctx *k)
         k->rtos.sem_delete(S->state_sem);
 
     S->cfg.gain_mode = S->gain_mode & 3u;
+    S->cfg.view_mode = S->view_mode;
+    S->cfg.rf_span_idx = S->rf_span_idx;
+    S->cfg.rf_snap = S->rf_snap;
     cw_cfg_save(&S->cfg);
     S = NULL;
     K = NULL;
@@ -1202,6 +1602,12 @@ int cw_sim_slot_info(int idx, int *out_active, int *out_hz, int *out_wpm, char *
 int      cw_sim_selected_slot(void) { return S ? (int)S->selected_slot : -1; }
 int      cw_sim_hold(void)          { return S ? (int)S->hold : 0; }
 int      cw_sim_gain_mode(void)     { return S ? (int)S->gain_mode : 0; }
+int      cw_sim_view_mode(void)     { return S ? (int)S->view_mode : -1; }
+int      cw_sim_rf_span_idx(void)   { return S ? (int)S->rf_span_idx : -1; }
+int      cw_sim_rf_snap(void)       { return S ? (int)S->rf_snap : 0; }
+uint32_t cw_sim_rf_frames(void)     { return S ? __atomic_load_n(&S->rf_frames, __ATOMIC_ACQUIRE) : 0u; }
+int      cw_sim_focus_id(void)      { return S ? (int)S->focus_id : -1; }
+unsigned cw_sim_filter_hz(void)     { return S ? (unsigned)S->filter_hz : 0u; }
 int      cw_sim_kb_open(void)       { return S ? (int)S->kb_open : 0; }
 int      cw_sim_tx_state(void)      { return S ? (int)__atomic_load_n(&S->tx_state, __ATOMIC_ACQUIRE) : 0; }
 unsigned cw_sim_tx_wpm(void)        { return S ? (unsigned)cw_app_current_tx_wpm() : 0u; }

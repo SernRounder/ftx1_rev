@@ -2,7 +2,7 @@
   "id": "ft8",
   "title": "FT8 / FT4 / JS8",
   "author": "FTX-1 FXP",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "summary": "FT8, FT4 and JS8 Normal receive and transmit",
   "category": "modem"
 }

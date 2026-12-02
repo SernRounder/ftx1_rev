@@ -24,9 +24,9 @@ const char *sstv_qsy_label(unsigned idx)
 
 void sstv_qsy(struct sstv_app *s, unsigned idx)
 {
-    int freq = K->radio.set_freq_hz(0u, SSTV_QSY[idx].hz);
-    int mode = K->radio.set_mode(0u, SSTV_QSY[idx].mode);
-    K->radio.set_filter_hz(2700u);
+    int freq = fxp_cat_set_freq_hz(K, 0u, SSTV_QSY[idx].hz);
+    int mode = fxp_cat_set_mode(K, 0u, SSTV_QSY[idx].mode);
+    fxp_cat_set_filter_hz(K, 2700u);
     s->status = freq == 0 && mode == 0 ? SSTV_QSY[idx].label : "Tuning failed";
     s->page = SSTV_OPERATE;
 }
@@ -431,7 +431,7 @@ static int sstv_main(const struct fxp_v2_ctx *k)
     sstv_scope_init(&s->scope, scope_work, scope_bytes);
     sstv_gen_test_card(s, s->cfg.test_style);
 
-    k->radio.set_filter_hz(2700u);
+    fxp_cat_set_filter_hz(k, 2700u);
     k->input.set_dial_passthrough(FXP_DIAL_MAIN, 1);
     k->audio.rx_enable(1, 0, 0);
     s->dirty = 1u;
